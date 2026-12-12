@@ -1,0 +1,1474 @@
+"""End-to-end tests for the Hospital OPD External Patient Booking FastAPI service."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from hospital_data.api.app import create_app
+from hospital_data.generate_mock_data import _match_department
+from hospital_data.models import (
+    AppointmentSlot,
+    Base,
+    Department,
+    Doctor,
+    DoctorSchedule,
+    HealthPackage,
+    LabOrder,
+    OpdVisit,
+    Patient,
+    PatientMedicalHistory,
+    Appointment,
+    SymptomDepartmentMapping,
+)
+
+
+@pytest.fixture()
+def api_client(tmp_path: Path):
+    """Create an isolated in-memory SQLite database seeded with realistic OPD records."""
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+    yesterday = today - timedelta(days=1)
+    marker = "TEST_DEMO"
+
+    with SessionLocal() as db:
+        dept_card = Department(
+            department_code="NMC-DEPT-001",
+            name="Cardiology",
+            description="Cardiovascular outpatient care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_neuro = Department(
+            department_code="NMC-DEPT-002",
+            name="Neurology",
+            description="Neurological outpatient care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_ortho = Department(
+            department_code="NMC-DEPT-003",
+            name="Orthopaedic Surgery",
+            description="Bone, joint, knee, and spine care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_gastro = Department(
+            department_code="NMC-DEPT-004",
+            name="Gastroenterology, Hepatology and Endoscopy",
+            description="Digestive, gastric, and abdominal care.",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([dept_card, dept_neuro, dept_ortho, dept_gastro])
+        db.flush()
+
+        doc_card = Doctor(
+            doctor_code="NMC-DOC-001",
+            full_name="Dr. Ramesh Sharma",
+            department_id=dept_card.id,
+            designation="Senior Consultant",
+            specialization="Interventional Cardiology",
+            qualification="MBBS, MD, DM (Cardiology)",
+            years_of_experience=14,
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            is_active=True,
+            languages_spoken="ENGLISH, NEPALI",
+            data_source=marker,
+        )
+        doc_neuro = Doctor(
+            doctor_code="NMC-DOC-002",
+            full_name="Dr. Sita Adhikari",
+            department_id=dept_neuro.id,
+            designation="Consultant",
+            specialization="Headache & Migraine",
+            qualification="MBBS, MD, DM (Neurology)",
+            years_of_experience=9,
+            consultation_fee_npr=Decimal("1100.00"),
+            currency="NPR",
+            is_active=True,
+            languages_spoken="ENGLISH, NEPALI",
+            data_source=marker,
+        )
+        doc_ortho = Doctor(
+            doctor_code="NMC-DOC-003",
+            full_name="Dr. Bikram Gurung",
+            department_id=dept_ortho.id,
+            designation="Consultant",
+            specialization="Joint & Spine Surgery",
+            qualification="MBBS, MS (Orthopaedics)",
+            years_of_experience=11,
+            consultation_fee_npr=Decimal("1000.00"),
+            currency="NPR",
+            is_active=True,
+            languages_spoken="ENGLISH, NEPALI",
+            data_source=marker,
+        )
+        doc_gastro = Doctor(
+            doctor_code="NMC-DOC-004",
+            full_name="Dr. Anjali Karki",
+            department_id=dept_gastro.id,
+            designation="Consultant",
+            specialization="Gastroenterology & Hepatology",
+            qualification="MBBS, MD, DM (Gastroenterology)",
+            years_of_experience=8,
+            consultation_fee_npr=Decimal("1050.00"),
+            currency="NPR",
+            is_active=True,
+            languages_spoken="ENGLISH, NEPALI",
+            data_source=marker,
+        )
+        db.add_all([doc_card, doc_neuro, doc_ortho, doc_gastro])
+        db.flush()
+
+        db.add_all(
+            [
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-001",
+                    symptom_keyword="chest pain",
+                    department_id=dept_card.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Cardiac triage",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-002",
+                    symptom_keyword="migraine",
+                    department_id=dept_neuro.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Neuro triage",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-003",
+                    symptom_keyword="ghuda dukhxa",
+                    department_id=dept_ortho.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali: knee pain",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-004",
+                    symptom_keyword="घुँडा दुख्छ",
+                    department_id=dept_ortho.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali Devanagari: knee pain",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-005",
+                    symptom_keyword="pet gududud hunxa",
+                    department_id=dept_gastro.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali: stomach rumbling",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-006",
+                    symptom_keyword="pet gudgud hunxa",
+                    department_id=dept_gastro.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali: stomach rumbling",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-007",
+                    symptom_keyword="chhati dukhxa",
+                    department_id=dept_card.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali: chest pain",
+                    data_source=marker,
+                ),
+                SymptomDepartmentMapping(
+                    mapping_code="SYM-008",
+                    symptom_keyword="tauko dukhxa",
+                    department_id=dept_neuro.id,
+                    priority_weight=10,
+                    notes="[SYNTHETIC DEMO RECORD] Nepali: headache",
+                    data_source=marker,
+                ),
+            ]
+        )
+
+        sched_card = DoctorSchedule(
+            schedule_code="SCH-0001",
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            day_of_week=tomorrow.weekday(),
+            day_name=tomorrow.strftime("%A"),
+            session_type="morning",
+            opd_start_time=time(9, 0),
+            opd_end_time=time(10, 0),
+            slot_duration_minutes=30,
+            is_working_day=True,
+            is_reduced_hours=False,
+            effective_from=yesterday,
+            effective_to=tomorrow + timedelta(days=7),
+            data_source=marker,
+        )
+        sched_neuro = DoctorSchedule(
+            schedule_code="SCH-0002",
+            doctor_id=doc_neuro.id,
+            department_id=dept_neuro.id,
+            day_of_week=tomorrow.weekday(),
+            day_name=tomorrow.strftime("%A"),
+            session_type="morning",
+            opd_start_time=time(10, 0),
+            opd_end_time=time(11, 0),
+            slot_duration_minutes=30,
+            is_working_day=True,
+            is_reduced_hours=False,
+            effective_from=yesterday,
+            effective_to=tomorrow + timedelta(days=7),
+            data_source=marker,
+        )
+        sched_ortho = DoctorSchedule(
+            schedule_code="SCH-0003",
+            doctor_id=doc_ortho.id,
+            department_id=dept_ortho.id,
+            day_of_week=tomorrow.weekday(),
+            day_name=tomorrow.strftime("%A"),
+            session_type="morning",
+            opd_start_time=time(11, 0),
+            opd_end_time=time(12, 0),
+            slot_duration_minutes=30,
+            is_working_day=True,
+            is_reduced_hours=False,
+            effective_from=yesterday,
+            effective_to=tomorrow + timedelta(days=7),
+            data_source=marker,
+        )
+        sched_gastro = DoctorSchedule(
+            schedule_code="SCH-0004",
+            doctor_id=doc_gastro.id,
+            department_id=dept_gastro.id,
+            day_of_week=tomorrow.weekday(),
+            day_name=tomorrow.strftime("%A"),
+            session_type="morning",
+            opd_start_time=time(12, 0),
+            opd_end_time=time(13, 0),
+            slot_duration_minutes=30,
+            is_working_day=True,
+            is_reduced_hours=False,
+            effective_from=yesterday,
+            effective_to=tomorrow + timedelta(days=7),
+            data_source=marker,
+        )
+        db.add_all([sched_card, sched_neuro, sched_ortho, sched_gastro])
+        db.flush()
+
+        slot_past = AppointmentSlot(
+            slot_code="SLT-000001",
+            schedule_id=sched_card.id,
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            slot_date=yesterday,
+            start_time=time(9, 0),
+            end_time=time(9, 30),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="booked",
+            data_source=marker,
+        )
+        slot_avail_1 = AppointmentSlot(
+            slot_code="SLT-000002",
+            schedule_id=sched_card.id,
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            slot_date=tomorrow,
+            start_time=time(9, 0),
+            end_time=time(9, 30),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="available",
+            data_source=marker,
+        )
+        slot_avail_2 = AppointmentSlot(
+            slot_code="SLT-000003",
+            schedule_id=sched_card.id,
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            slot_date=tomorrow,
+            start_time=time(9, 30),
+            end_time=time(10, 0),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="available",
+            data_source=marker,
+        )
+        slot_neuro_1 = AppointmentSlot(
+            slot_code="SLT-000004",
+            schedule_id=sched_neuro.id,
+            doctor_id=doc_neuro.id,
+            department_id=dept_neuro.id,
+            slot_date=tomorrow,
+            start_time=time(10, 0),
+            end_time=time(10, 30),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="available",
+            data_source=marker,
+        )
+        slot_ortho_1 = AppointmentSlot(
+            slot_code="SLT-000005",
+            schedule_id=sched_ortho.id,
+            doctor_id=doc_ortho.id,
+            department_id=dept_ortho.id,
+            slot_date=tomorrow,
+            start_time=time(11, 0),
+            end_time=time(11, 30),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="available",
+            data_source=marker,
+        )
+        slot_gastro_1 = AppointmentSlot(
+            slot_code="SLT-000006",
+            schedule_id=sched_gastro.id,
+            doctor_id=doc_gastro.id,
+            department_id=dept_gastro.id,
+            slot_date=tomorrow,
+            start_time=time(12, 0),
+            end_time=time(12, 30),
+            session_type="morning",
+            slot_duration_minutes=30,
+            status="available",
+            data_source=marker,
+        )
+        db.add_all([slot_past, slot_avail_1, slot_avail_2, slot_neuro_1, slot_ortho_1, slot_gastro_1])
+        db.flush()
+
+        existing_pat = Patient(
+            patient_code="PAT-0001",
+            full_name="Aarav Shrestha",
+            date_of_birth=date(1988, 5, 10),
+            gender="Male",
+            phone_number="+977-98000-00001",
+            email="aarav@demo.hospital.example",
+            address="Ward 10, Baneshwor, Kathmandu",
+            blood_group="O+",
+            registration_date=yesterday - timedelta(days=30),
+            registration_type="returning",
+            data_source=marker,
+        )
+        db.add(existing_pat)
+        db.flush()
+
+        db.add(
+            PatientMedicalHistory(
+                history_code="HIS-0001",
+                patient_id=existing_pat.id,
+                condition_name="Hypertension",
+                condition_status="active",
+                severity="moderate",
+                current_medications="Amlodipine 5 mg OD",
+                known_allergies="Penicillin",
+                previous_diagnoses="Stage 1 hypertension",
+                previous_consultations="Cardiology OPD",
+                recorded_date=yesterday - timedelta(days=10),
+                notes="[SYNTHETIC DEMO RECORD]",
+                is_synthetic=True,
+                data_source=marker,
+            )
+        )
+
+        past_appt = Appointment(
+            appointment_code="APT-00001",
+            patient_id=existing_pat.id,
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            slot_id=slot_past.id,
+            appointment_date=yesterday,
+            appointment_time=time(9, 0),
+            reason_for_visit="BP follow-up",
+            booking_status="completed",
+            booking_channel="website",
+            booking_timestamp=datetime.combine(yesterday - timedelta(days=1), time(10, 0)),
+            confirmation_status="confirmed",
+            check_in_time=datetime.combine(yesterday, time(8, 50)),
+            data_source=marker,
+        )
+        db.add(past_appt)
+        db.flush()
+
+        past_visit = OpdVisit(
+            visit_code="VIS-00001",
+            appointment_id=past_appt.id,
+            patient_id=existing_pat.id,
+            doctor_id=doc_card.id,
+            department_id=dept_card.id,
+            visit_date=yesterday,
+            scheduled_time=time(9, 0),
+            check_in_time=datetime.combine(yesterday, time(8, 50)),
+            consultation_start_time=datetime.combine(yesterday, time(9, 5)),
+            consultation_end_time=datetime.combine(yesterday, time(9, 25)),
+            waiting_time_minutes=15,
+            appointment_delay_minutes=5,
+            consultation_duration_minutes=20,
+            visit_type="follow_up",
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            visit_status="completed",
+            is_synthetic=True,
+            data_source=marker,
+        )
+        db.add(past_visit)
+        db.flush()
+
+        db.add(
+            LabOrder(
+                lab_order_code="LAB-00001",
+                visit_id=past_visit.id,
+                patient_id=existing_pat.id,
+                doctor_id=doc_card.id,
+                test_name="Fasting Lipid Profile",
+                test_category="Biochemistry",
+                priority="routine",
+                order_status="completed",
+                test_fee_npr=Decimal("950.00"),
+                currency="NPR",
+                ordered_at=datetime.combine(yesterday, time(9, 22)),
+                sample_id="SID-2026-00001",
+                report_access_password="NMC-654321",
+                bill_receipt_number="BILL-2026-00001",
+                result_summary="[SYNTHETIC DEMO RECORD] LDL borderline elevated.",
+                is_synthetic=True,
+                data_source=marker,
+            )
+        )
+
+        db.add(
+            HealthPackage(
+                package_code="NMC-PKG-001",
+                name="Basic Health Package",
+                description="Essential preventive health checkup.",
+                included_tests="CBC; Lipid Profile; LFT; RFT",
+                price_npr=Decimal("8500.00"),
+                original_price_npr=Decimal("11300.00"),
+                savings_npr=Decimal("2800.00"),
+                currency="NPR",
+                is_active=True,
+                data_source=marker,
+            )
+        )
+        db.commit()
+
+    app = create_app(engine=engine, confirmations_dir=tmp_path / "confirmations")
+    with TestClient(app) as client:
+        yield client
+    engine.dispose()
+
+
+def test_steps_1_2_3_triage_and_slots(api_client: TestClient) -> None:
+    # Step 1 & 2: Symptom triage ("chest pain" -> Cardiology, non-diagnostic disclaimer)
+    res = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"symptoms": "I've been experiencing chest pain."},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["matched_by"] == "symptom_triage"
+    assert body["recommended_department"]["name"] == "Cardiology"
+    assert "not a medical diagnosis" in body["disclaimer"].lower()
+    assert len(body["recommended_doctors"]) == 1
+    doc_rec = body["recommended_doctors"][0]
+    assert doc_rec["doctor"]["full_name"] == "Dr. Ramesh Sharma"
+    assert doc_rec["next_available_slot"]["status"] == "available"
+
+    # Direct department preference ("cardiologist")
+    res_dept = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"department_name": "cardiologist"},
+    )
+    assert res_dept.status_code == 200
+    assert res_dept.json()["recommended_department"]["name"] == "Cardiology"
+
+    # Direct doctor preference ("Dr. Sharma")
+    res_doc = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"doctor_name": "Dr. Sharma"},
+    )
+    assert res_doc.status_code == 200
+    assert res_doc.json()["matched_by"] == "doctor_preference"
+    assert res_doc.json()["recommended_doctors"][0]["doctor"]["full_name"] == "Dr. Ramesh Sharma"
+
+    # Step 3: Doctor-wise and Department-wise slots
+    doc_id = doc_rec["doctor"]["id"]
+    dept_id = body["recommended_department"]["id"]
+
+    slots_doc = api_client.get(f"/api/v1/doctors/{doc_id}/slots", params={"status_filter": "all"})
+    assert slots_doc.status_code == 200
+    assert slots_doc.json()["summary"]["available_slots"] == 2
+    assert slots_doc.json()["summary"]["booked_slots"] == 0
+
+    slots_doc_with_past = api_client.get(
+        f"/api/v1/doctors/{doc_id}/slots",
+        params={"status_filter": "all", "date_from": (date.today() - timedelta(days=2)).isoformat()},
+    )
+    assert slots_doc_with_past.status_code == 200
+    assert slots_doc_with_past.json()["summary"]["booked_slots"] == 1
+
+    slots_dept = api_client.get(f"/api/v1/departments/{dept_id}/slots")
+    assert slots_dept.status_code == 200
+    assert len(slots_dept.json()["slots"]) == 2
+
+
+def test_steps_4_5_6_existing_patient_booking_pdf_and_cancel(api_client: TestClient) -> None:
+    # Step 4: Existing patient lookup retrieves allergies & medications
+    lookup = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001", "date_of_birth": "1988-05-10"},
+    )
+    assert lookup.status_code == 200
+    pat_data = lookup.json()
+    assert pat_data["exists"] is True
+    assert pat_data["next_action"] == "use_existing_patient"
+    assert "Penicillin" in pat_data["allergy_summary"]
+    assert "Amlodipine 5 mg OD" in pat_data["medication_summary"]
+    patient_id = pat_data["patient"]["id"]
+
+    # Pick an available Cardiology slot
+    slots = api_client.get("/api/v1/doctors/1/slots").json()["slots"]
+    slot_id = slots[0]["id"]
+
+    # Step 5: Preview appointment details before final confirmation
+    preview = api_client.post(
+        "/api/v1/appointments/preview",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_id,
+            "reason_for_visit": "Chest discomfort on exertion",
+        },
+    )
+    assert preview.status_code == 200
+    prev_body = preview.json()
+    assert prev_body["ready_to_confirm"] is True
+    assert prev_body["doctor"]["full_name"] == "Dr. Ramesh Sharma"
+    assert prev_body["consultation_fee_npr"] == 1200.0
+    assert "Penicillin" in prev_body["allergy_summary"]
+
+    # Step 6: Must require confirmed=true
+    unconfirmed = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_id,
+            "reason_for_visit": "Chest discomfort on exertion",
+            "confirmed": False,
+        },
+    )
+    assert unconfirmed.status_code == 400
+
+    # Confirm booking -> reserves slot + generates PDF
+    booked = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_id,
+            "reason_for_visit": "Chest discomfort on exertion",
+            "confirmed": True,
+        },
+    )
+    assert booked.status_code == 201
+    conf = booked.json()
+    appt_code = conf["appointment_code"]
+    assert conf["confirmation_status"] == "confirmed"
+    assert conf["confirmation_pdf_url"] == f"/api/v1/appointments/{appt_code}/confirmation.pdf"
+
+    # Double-booking same slot must fail with 409 Conflict
+    dup = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_id,
+            "reason_for_visit": "Duplicate attempt",
+            "confirmed": True,
+        },
+    )
+    assert dup.status_code == 409
+
+    # Download confirmation PDF
+    pdf_resp = api_client.get(conf["confirmation_pdf_url"])
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert pdf_resp.content.startswith(b"%PDF-")
+
+    # Cancel releases slot back to available
+    cancel_resp = api_client.post(
+        f"/api/v1/appointments/{appt_code}/cancel",
+        json={"reason": "Patient requested reschedule"},
+    )
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["released_slot_status"] == "available"
+
+
+def test_new_patient_registration_without_email_and_support_endpoints(
+    api_client: TestClient,
+) -> None:
+    # Lookup missing patient
+    missing = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-99999", "date_of_birth": "1994-03-18"},
+    )
+    assert missing.status_code == 200
+    assert missing.json()["exists"] is False
+    assert missing.json()["next_action"] == "register_new_patient"
+
+    # Register new patient without email + with allergies & medications
+    created = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Binita Maharjan",
+            "date_of_birth": "1994-03-18",
+            "gender": "Female",
+            "phone_number": "+977-98000-99999",
+            "email": None,
+            "address": "Ward 4, Jawalakhel, Lalitpur",
+            "blood_group": "B+",
+            "existing_conditions": ["Migraine"],
+            "known_allergies": "Aspirin / NSAIDs",
+            "current_medications": "Propranolol 40 mg OD",
+        },
+    )
+    assert created.status_code == 201
+    new_pat = created.json()
+    assert new_pat["patient"]["email"] is None
+    assert "Aspirin / NSAIDs" in new_pat["allergy_summary"]
+    assert "Propranolol 40 mg OD" in new_pat["medication_summary"]
+
+    # Duplicate phone fails with 409 (with or without +977 / hyphens)
+    dup_pat = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Duplicate Phone",
+            "date_of_birth": "1994-03-18",
+            "gender": "Female",
+            "phone_number": "+977-98000-99999",
+            "address": "Ward 4, Lalitpur",
+        },
+    )
+    assert dup_pat.status_code == 409
+
+    dup_no_cc = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Duplicate Phone No CC",
+            "date_of_birth": "1994-03-18",
+            "gender": "Female",
+            "phone_number": "9800099999",
+            "address": "Ward 4, Lalitpur",
+        },
+    )
+    assert dup_no_cc.status_code == 409
+
+    # Register new patient without +977 prefix -> stored canonically and searchable with/without +977
+    created_no_cc = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Nabin Poudel",
+            "date_of_birth": "1991-07-22",
+            "gender": "Male",
+            "phone_number": "9800088888",
+            "address": "Ward 12, Patan, Lalitpur",
+        },
+    )
+    assert created_no_cc.status_code == 201
+    assert created_no_cc.json()["patient"]["phone_number"] == "+977-98000-88888"
+
+    for fmt in ("9800088888", "+977-98000-88888"):
+        res_fmt = api_client.post(
+            "/api/v1/patients/lookup",
+            json={"phone_number": fmt, "dob": "1991-07-22"},
+        )
+        assert res_fmt.status_code == 200
+        assert res_fmt.json()["exists"] is True
+        assert res_fmt.json()["patient"]["full_name"] == "Nabin Poudel"
+
+    # Health packages endpoint
+    pkgs = api_client.get("/api/v1/health-packages")
+    assert pkgs.status_code == 200
+    assert pkgs.json()["total"] == 1
+    assert pkgs.json()["items"][0]["price_npr"] == 8500.0
+
+    # Lab report SID + password lookup
+    lab_ok = api_client.post(
+        "/api/v1/lab-reports/lookup",
+        json={"sample_id": "SID-2026-00001", "password": "NMC-654321"},
+    )
+    assert lab_ok.status_code == 200
+    assert lab_ok.json()["test_name"] == "Fasting Lipid Profile"
+
+    lab_bad_pw = api_client.post(
+        "/api/v1/lab-reports/lookup",
+        json={"sample_id": "SID-2026-00001", "password": "WRONG-PASSWORD"},
+    )
+    assert lab_bad_pw.status_code == 401
+
+
+def test_nepali_symptom_triage_routing(api_client: TestClient) -> None:
+    cases = [
+        ("mero ghuda dukhxa", "Orthopaedic Surgery", "ghuda dukhxa"),
+        ("mero ghuda ekdam dukhcha", "Orthopaedic Surgery", "ghuda dukhxa"),
+        ("malai pet gududud hunxa", "Gastroenterology, Hepatology and Endoscopy", "pet gududud hunxa"),
+        ("pet gudgud huncha", "Gastroenterology, Hepatology and Endoscopy", "pet gudgud hunxa"),
+        ("malai chhati dukhxa", "Cardiology", "chhati dukhxa"),
+        ("घुँडा दुख्छ", "Orthopaedic Surgery", "घुँडा दुख्छ"),
+    ]
+    for symptom_text, expected_dept, expected_kw in cases:
+        res = api_client.post(
+            "/api/v1/triage/recommend",
+            json={"symptoms": symptom_text},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["matched_by"] == "symptom_triage"
+        assert body["recommended_department"]["name"] == expected_dept
+        assert expected_kw in body["matched_symptoms"]
+
+
+def test_match_department_avoids_substring_collisions() -> None:
+    dept_names = [
+        "Anesthesia and Pain Management",
+        "Cardio Vascular and Thoracic Surgery",
+        "Cardiology",
+        "Dentistry",
+        "Dermato-Venereology & Cosmetology",
+        "ENT-Head and Neck Surgery",
+        "Gastroenterology, Hepatology and Endoscopy",
+        "Internal Medicine and Endocrinology",
+        "Nephrology & Kidney Transplantation",
+        "Neurology",
+        "Obstetrics and Gynaecology",
+        "Ophthalmology",
+        "Orthopaedic Surgery",
+        "Paediatric Cataract Surgery",
+        "Paediatrics",
+        "Psychiatry and Clinical Psychology",
+        "Pulmonary, Critical Care & Sleep Medicine",
+        "Urology and Kidney Transplantation",
+    ]
+    depts = [Department(name=name, is_active=True) for name in dept_names]
+
+    assert _match_department("Gastroenterology", depts).name == "Gastroenterology, Hepatology and Endoscopy"
+    assert _match_department("ENT", depts).name == "ENT-Head and Neck Surgery"
+    assert _match_department("Urology", depts).name == "Urology and Kidney Transplantation"
+    assert _match_department("Nephrology", depts).name == "Nephrology & Kidney Transplantation"
+    assert _match_department("Neurology", depts).name == "Neurology"
+    assert _match_department("Orthopedics", depts).name == "Orthopaedic Surgery"
+    assert _match_department("Pediatrics", depts).name == "Paediatrics"
+    assert _match_department("Cardiology", depts).name == "Cardiology"
+    assert _match_department("Dermatology", depts).name == "Dermato-Venereology & Cosmetology"
+    assert _match_department("Gynecology", depts).name == "Obstetrics and Gynaecology"
+    assert _match_department("Pulmonology", depts).name == "Pulmonary, Critical Care & Sleep Medicine"
+    assert _match_department("Psychiatry", depts).name == "Psychiatry and Clinical Psychology"
+    assert _match_department("General Medicine", depts).name == "Internal Medicine and Endocrinology"
+
+
+def test_auto_assign_least_used_doctor_when_doctor_and_department_omitted(tmp_path: Path) -> None:
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    marker = "TEST_AUTO_ASSIGN"
+    day_1 = date.today() + timedelta(days=3)
+    day_2 = date.today() + timedelta(days=4)
+    day_3 = date.today() + timedelta(days=5)
+
+    with SessionLocal() as db:
+        dept_card = Department(
+            department_code="NMC-DEPT-101",
+            name="Cardiology",
+            description="Heart care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_neuro = Department(
+            department_code="NMC-DEPT-102",
+            name="Neurology",
+            description="Brain & nerve care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_ortho = Department(
+            department_code="NMC-DEPT-103",
+            name="Orthopaedic Surgery",
+            description="Bone & joint care.",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([dept_card, dept_neuro, dept_ortho])
+        db.flush()
+
+        doc_a = Doctor(
+            doctor_code="NMC-DOC-101",
+            full_name="Dr. Busy Cardiologist",
+            department_id=dept_card.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=15,
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_a2 = Doctor(
+            doctor_code="NMC-DOC-102",
+            full_name="Dr. Free Cardiologist",
+            department_id=dept_card.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=7,
+            consultation_fee_npr=Decimal("1000.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_b = Doctor(
+            doctor_code="NMC-DOC-103",
+            full_name="Dr. Least Used Neurologist",
+            department_id=dept_neuro.id,
+            specialization="Neurology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=10,
+            consultation_fee_npr=Decimal("1100.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_c = Doctor(
+            doctor_code="NMC-DOC-104",
+            full_name="Dr. Unavailable Orthopedist",
+            department_id=dept_ortho.id,
+            specialization="Orthopaedics",
+            qualification="MBBS, MS",
+            years_of_experience=8,
+            consultation_fee_npr=Decimal("950.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([doc_a, doc_a2, doc_b, doc_c])
+        db.flush()
+
+        patient = Patient(
+            patient_code="PAT-1001",
+            full_name="Suman Thapa",
+            date_of_birth=date(1992, 4, 15),
+            gender="Male",
+            phone_number="+977-98000-11111",
+            address="Lalitpur",
+            blood_group="O+",
+            registration_date=date.today() - timedelta(days=5),
+            registration_type="returning",
+            data_source=marker,
+        )
+        db.add(patient)
+        db.flush()
+
+        schedules = []
+        for idx, (doc, d_day) in enumerate(
+            [
+                (doc_a, day_1),
+                (doc_b, day_1),
+                (doc_c, day_1),
+                (doc_a, day_2),
+                (doc_a2, day_2),
+                (doc_a, day_3),
+                (doc_b, day_3),
+            ],
+            start=1,
+        ):
+            sc = DoctorSchedule(
+                schedule_code=f"SCH-A{idx:03d}",
+                doctor_id=doc.id,
+                department_id=doc.department_id,
+                day_of_week=d_day.weekday(),
+                day_name=d_day.strftime("%A"),
+                session_type="morning",
+                opd_start_time=time(9, 0),
+                opd_end_time=time(12, 0),
+                slot_duration_minutes=30,
+                is_working_day=True,
+                is_reduced_hours=False,
+                effective_from=day_1 - timedelta(days=2),
+                effective_to=day_3 + timedelta(days=2),
+                data_source=marker,
+            )
+            db.add(sc)
+            db.flush()
+            schedules.append((sc, doc, d_day))
+
+        slot_seq = 0
+
+        def _add_slot(sc: DoctorSchedule, doc: Doctor, d_day: date, hour: int, st: str) -> AppointmentSlot:
+            nonlocal slot_seq
+            slot_seq += 1
+            sl = AppointmentSlot(
+                slot_code=f"SLT-A{slot_seq:04d}",
+                schedule_id=sc.id,
+                doctor_id=doc.id,
+                department_id=doc.department_id,
+                slot_date=d_day,
+                start_time=time(hour, 0),
+                end_time=time(hour, 30),
+                session_type="morning",
+                slot_duration_minutes=30,
+                status=st,
+                data_source=marker,
+            )
+            db.add(sl)
+            db.flush()
+            return sl
+
+        # Day 1: doc_a has 2 booked + 2 avail; doc_b has 0 booked + 2 avail; doc_c has 0 booked + 0 avail
+        _add_slot(schedules[0][0], doc_a, day_1, 9, "booked")
+        _add_slot(schedules[0][0], doc_a, day_1, 10, "booked")
+        _add_slot(schedules[0][0], doc_a, day_1, 11, "available")
+        _add_slot(schedules[0][0], doc_a, day_1, 12, "available")
+        _add_slot(schedules[1][0], doc_b, day_1, 9, "available")
+        _add_slot(schedules[1][0], doc_b, day_1, 10, "available")
+        _add_slot(schedules[2][0], doc_c, day_1, 9, "unavailable")
+
+        # Day 2 (for Cardiology department-only check): doc_a has 2 booked + 1 avail; doc_a2 has 0 booked + 2 avail
+        _add_slot(schedules[3][0], doc_a, day_2, 9, "booked")
+        _add_slot(schedules[3][0], doc_a, day_2, 10, "booked")
+        _add_slot(schedules[3][0], doc_a, day_2, 11, "available")
+        _add_slot(schedules[4][0], doc_a2, day_2, 9, "available")
+        _add_slot(schedules[4][0], doc_a2, day_2, 10, "available")
+
+        # Day 3 (cancelled appointment does not count as used):
+        # doc_a has 1 confirmed appointment + 1 avail; doc_b has 1 cancelled appointment + 1 avail
+        sl_confirmed = _add_slot(schedules[5][0], doc_a, day_3, 9, "booked")
+        _add_slot(schedules[5][0], doc_a, day_3, 10, "available")
+        sl_cancelled = _add_slot(schedules[6][0], doc_b, day_3, 9, "available")
+        _add_slot(schedules[6][0], doc_b, day_3, 10, "available")
+
+        db.add_all(
+            [
+                Appointment(
+                    appointment_code="APT-A901",
+                    patient_id=patient.id,
+                    doctor_id=doc_a.id,
+                    department_id=doc_a.department_id,
+                    slot_id=sl_confirmed.id,
+                    appointment_date=day_3,
+                    appointment_time=time(9, 0),
+                    reason_for_visit="Follow up",
+                    booking_status="confirmed",
+                    booking_channel="website",
+                    booking_timestamp=datetime.now(),
+                    confirmation_status="confirmed",
+                    data_source=marker,
+                ),
+                Appointment(
+                    appointment_code="APT-A902",
+                    patient_id=patient.id,
+                    doctor_id=doc_b.id,
+                    department_id=doc_b.department_id,
+                    slot_id=sl_cancelled.id,
+                    appointment_date=day_3,
+                    appointment_time=time(9, 0),
+                    reason_for_visit="Cancelled visit",
+                    booking_status="cancelled",
+                    booking_channel="website",
+                    booking_timestamp=datetime.now(),
+                    confirmation_status="cancelled",
+                    data_source=marker,
+                ),
+            ]
+        )
+        db.commit()
+        patient_id = patient.id
+
+    app = create_app(engine=engine, confirmations_dir=tmp_path / "confirmations")
+    with TestClient(app) as client:
+        # Scenario 1: Neither doctor nor department provided -> preview & book least-used doctor (doc_b)
+        prev = client.post(
+            "/api/v1/appointments/preview",
+            json={
+                "patient_id": patient_id,
+                "appointment_date": day_1.isoformat(),
+                "reason_for_visit": "General consultation",
+            },
+        )
+        assert prev.status_code == 200
+        prev_body = prev.json()
+        assert prev_body["auto_assigned"] is True
+        assert prev_body["doctor"]["full_name"] == "Dr. Least Used Neurologist"
+        assert "least-used doctor" in (prev_body["assignment_note"] or "").lower()
+
+        booked_1 = client.post(
+            "/api/v1/appointments",
+            json={
+                "patient_id": patient_id,
+                "appointment_date": day_1.isoformat(),
+                "reason_for_visit": "General consultation",
+                "confirmed": True,
+            },
+        )
+        assert booked_1.status_code == 201
+        b1_body = booked_1.json()
+        assert b1_body["auto_assigned"] is True
+        assert b1_body["doctor"]["full_name"] == "Dr. Least Used Neurologist"
+        assert Path(b1_body["confirmation_pdf_path"]).is_file()
+        assert client.get(b1_body["confirmation_pdf_url"]).status_code == 200
+
+        # Booking a 2nd appointment on day_1: doc_b (1 used) is still less used than doc_a (2 used)
+        booked_2 = client.post(
+            "/api/v1/appointments",
+            json={
+                "patient_id": patient_id,
+                "appointment_date": day_1.isoformat(),
+                "reason_for_visit": "Second consult",
+                "confirmed": True,
+            },
+        )
+        assert booked_2.status_code == 201
+        assert booked_2.json()["doctor"]["full_name"] == "Dr. Least Used Neurologist"
+
+        # Scenario 2: Department provided ("Cardiology"), doctor omitted -> picks least-used doc_a2
+        dept_booked = client.post(
+            "/api/v1/appointments",
+            json={
+                "patient_id": patient_id,
+                "department_name": "Cardiology",
+                "appointment_date": day_2.isoformat(),
+                "reason_for_visit": "Heart checkup",
+                "confirmed": True,
+            },
+        )
+        assert dept_booked.status_code == 201
+        assert dept_booked.json()["auto_assigned"] is True
+        assert dept_booked.json()["doctor"]["full_name"] == "Dr. Free Cardiologist"
+
+        # Scenario 3: Cancelled appointment on day_3 does not count as used -> picks doc_b (0 active) over doc_a (1 active)
+        cancel_check = client.post(
+            "/api/v1/appointments",
+            json={
+                "patient_id": patient_id,
+                "appointment_date": day_3.isoformat(),
+                "reason_for_visit": "Routine check",
+                "confirmed": True,
+            },
+        )
+        assert cancel_check.status_code == 201
+        assert cancel_check.json()["auto_assigned"] is True
+        assert cancel_check.json()["doctor"]["full_name"] == "Dr. Least Used Neurologist"
+
+    engine.dispose()
+
+
+def test_patient_lookup_requires_phone_and_dob(api_client: TestClient) -> None:
+    # Missing date_of_birth -> 422
+    no_dob = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001"},
+    )
+    assert no_dob.status_code == 422
+
+    # Missing phone_number -> 422
+    no_phone = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"date_of_birth": "1988-05-10"},
+    )
+    assert no_phone.status_code == 422
+
+    # Right phone, wrong DOB -> exists=False (does not leak existing patient)
+    wrong_dob = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001", "date_of_birth": "1999-01-01"},
+    )
+    assert wrong_dob.status_code == 200
+    assert wrong_dob.json()["exists"] is False
+    assert wrong_dob.json()["patient"] is None
+    assert wrong_dob.json()["next_action"] == "register_new_patient"
+
+    # Right phone + right date_of_birth -> exists=True
+    match_res = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001", "date_of_birth": "1988-05-10"},
+    )
+    assert match_res.status_code == 200
+    assert match_res.json()["exists"] is True
+    assert match_res.json()["patient"]["full_name"] == "Aarav Shrestha"
+    assert "Penicillin" in match_res.json()["allergy_summary"]
+
+    # Accepts 'dob' alias as well
+    alias_res = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001", "dob": "1988-05-10"},
+    )
+    assert alias_res.status_code == 200
+    assert alias_res.json()["exists"] is True
+    assert alias_res.json()["patient"]["full_name"] == "Aarav Shrestha"
+
+    # +977, hyphens, spaces, and leading 0 are optional in lookup
+    for phone_variant in (
+        "9800000001",
+        "98000-00001",
+        "98000 00001",
+        "+9779800000001",
+        "977 98000 00001",
+        "09800000001",
+    ):
+        var_res = api_client.post(
+            "/api/v1/patients/lookup",
+            json={"phone_number": phone_variant, "dob": "1988-05-10"},
+        )
+        assert var_res.status_code == 200
+        assert var_res.json()["exists"] is True
+        assert var_res.json()["patient"]["full_name"] == "Aarav Shrestha"
+
+
+def test_triage_only_recommends_doctors_and_departments_with_available_slots(tmp_path: Path) -> None:
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    marker = "TEST_BOOKABLE_ONLY"
+    day_1 = date.today() + timedelta(days=2)
+    empty_day = date.today() + timedelta(days=10)
+
+    with SessionLocal() as db:
+        dept_card = Department(
+            department_code="NMC-DEPT-201",
+            name="Cardiology",
+            description="Heart care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_derm = Department(
+            department_code="NMC-DEPT-202",
+            name="Dermatology",
+            description="Skin care (all booked out).",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_gm = Department(
+            department_code="NMC-DEPT-203",
+            name="Internal Medicine",
+            description="General outpatient care.",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([dept_card, dept_derm, dept_gm])
+        db.flush()
+
+        doc_card_avail = Doctor(
+            doctor_code="NMC-DOC-201",
+            full_name="Dr. Available Cardio",
+            department_id=dept_card.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=12,
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_card_booked = Doctor(
+            doctor_code="NMC-DOC-202",
+            full_name="Dr. Fully Booked Cardio",
+            department_id=dept_card.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=20,
+            consultation_fee_npr=Decimal("1500.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_derm_none = Doctor(
+            doctor_code="NMC-DOC-203",
+            full_name="Dr. No Slots Derm",
+            department_id=dept_derm.id,
+            specialization="Dermatology",
+            qualification="MBBS, MD",
+            years_of_experience=10,
+            consultation_fee_npr=Decimal("900.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_gm_avail = Doctor(
+            doctor_code="NMC-DOC-204",
+            full_name="Dr. Available General",
+            department_id=dept_gm.id,
+            specialization="Internal Medicine",
+            qualification="MBBS, MD",
+            years_of_experience=9,
+            consultation_fee_npr=Decimal("800.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([doc_card_avail, doc_card_booked, doc_derm_none, doc_gm_avail])
+        db.flush()
+
+        db.add(
+            SymptomDepartmentMapping(
+                mapping_code="SYM-201",
+                symptom_keyword="skin rash",
+                department_id=dept_derm.id,
+                priority_weight=10,
+                notes="[SYNTHETIC DEMO RECORD] Derm triage",
+                data_source=marker,
+            )
+        )
+
+        for idx, doc in enumerate(
+            [doc_card_avail, doc_card_booked, doc_derm_none, doc_gm_avail], start=1
+        ):
+            sc = DoctorSchedule(
+                schedule_code=f"SCH-B{idx:03d}",
+                doctor_id=doc.id,
+                department_id=doc.department_id,
+                day_of_week=day_1.weekday(),
+                day_name=day_1.strftime("%A"),
+                session_type="morning",
+                opd_start_time=time(9, 0),
+                opd_end_time=time(11, 0),
+                slot_duration_minutes=30,
+                is_working_day=True,
+                is_reduced_hours=False,
+                effective_from=day_1 - timedelta(days=1),
+                effective_to=day_1 + timedelta(days=1),
+                data_source=marker,
+            )
+            db.add(sc)
+            db.flush()
+
+            sl_status = "available" if doc in (doc_card_avail, doc_gm_avail) else "booked"
+            db.add(
+                AppointmentSlot(
+                    slot_code=f"SLT-B{idx:04d}",
+                    schedule_id=sc.id,
+                    doctor_id=doc.id,
+                    department_id=doc.department_id,
+                    slot_date=day_1,
+                    start_time=time(9, 0),
+                    end_time=time(9, 30),
+                    session_type="morning",
+                    slot_duration_minutes=30,
+                    status=sl_status,
+                    data_source=marker,
+                )
+            )
+        db.commit()
+
+    app = create_app(engine=engine, confirmations_dir=tmp_path / "confirmations")
+    with TestClient(app) as client:
+        # 1. Department triage excludes doctors with 0 available slots (even if more experienced)
+        res_dept = client.post("/api/v1/triage/recommend", json={"department_name": "Cardiology"})
+        assert res_dept.status_code == 200
+        dept_docs = res_dept.json()["recommended_doctors"]
+        assert len(dept_docs) == 1
+        assert dept_docs[0]["doctor"]["full_name"] == "Dr. Available Cardio"
+        assert dept_docs[0]["upcoming_available_count"] > 0
+        assert dept_docs[0]["next_available_slot"] is not None
+
+        # 2. Department with 0 available slots is NOT recommended
+        res_no_dept = client.post("/api/v1/triage/recommend", json={"department_name": "Dermatology"})
+        assert res_no_dept.status_code == 200
+        assert res_no_dept.json()["recommended_department"] is None
+        assert res_no_dept.json()["recommended_doctors"] == []
+
+        # 3. Doctor with 0 available slots is NOT recommended
+        res_no_doc = client.post(
+            "/api/v1/triage/recommend", json={"doctor_name": "Dr. Fully Booked Cardio"}
+        )
+        assert res_no_doc.status_code == 200
+        assert res_no_doc.json()["recommended_department"] is None
+        assert res_no_doc.json()["recommended_doctors"] == []
+
+        # 4. Symptom triage skips departments without available slots (Dermatology) and uses bookable fallback
+        res_sym = client.post("/api/v1/triage/recommend", json={"symptoms": "skin rash"})
+        assert res_sym.status_code == 200
+        assert res_sym.json()["recommended_department"]["name"] == "Internal Medicine"
+        assert res_sym.json()["recommended_doctors"][0]["doctor"]["full_name"] == "Dr. Available General"
+        assert res_sym.json()["recommended_doctors"][0]["upcoming_available_count"] > 0
+
+        # 5. Preferred date with zero available slots returns no recommendations
+        res_empty_date = client.post(
+            "/api/v1/triage/recommend",
+            json={"symptoms": "skin rash", "preferred_date": empty_day.isoformat()},
+        )
+        assert res_empty_date.status_code == 200
+        assert res_empty_date.json()["recommended_department"] is None
+        assert res_empty_date.json()["recommended_doctors"] == []
+
+    engine.dispose()
+
+
+def test_update_appointment_reschedule_metadata_and_auto_assign(api_client: TestClient) -> None:
+    lookup = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "9800000001", "date_of_birth": "1988-05-10"},
+    )
+    assert lookup.status_code == 200
+    patient_id = lookup.json()["patient"]["id"]
+
+    card_slots = api_client.get("/api/v1/doctors/1/slots").json()["slots"]
+    neuro_slots = api_client.get("/api/v1/doctors/2/slots").json()["slots"]
+    slot_card_1 = card_slots[0]["id"]
+    slot_card_2 = card_slots[1]["id"]
+    slot_neuro_1 = neuro_slots[0]["id"]
+
+    # Create primary appointment on slot_card_1 and a second appointment occupying slot_card_2
+    b1 = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_card_1,
+            "reason_for_visit": "Initial checkup",
+            "confirmed": True,
+        },
+    )
+    assert b1.status_code == 201
+    appt_code = b1.json()["appointment_code"]
+
+    b2 = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": slot_card_2,
+            "reason_for_visit": "Other occupied slot",
+            "confirmed": True,
+        },
+    )
+    assert b2.status_code == 201
+
+    # 1. Metadata-only update (including same slot_id) preserves slot and regenerates PDF
+    meta_res = api_client.patch(
+        f"/api/v1/appointments/{appt_code}",
+        json={
+            "slot_id": slot_card_1,
+            "reason_for_visit": "Updated chest tightness",
+            "booking_channel": "website",
+        },
+    )
+    assert meta_res.status_code == 200
+    meta_body = meta_res.json()
+    assert meta_body["slot_id"] == slot_card_1
+    assert meta_body["reason_for_visit"] == "Updated chest tightness"
+    assert meta_body["booking_channel"] == "website"
+    assert meta_body["auto_assigned"] is False
+    pdf_resp = api_client.get(meta_body["confirmation_pdf_url"])
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.content.startswith(b"%PDF-")
+
+    # 2. Rescheduling into an occupied slot returns 409 Conflict
+    conflict_res = api_client.patch(
+        f"/api/v1/appointments/{appt_code}",
+        json={"slot_id": slot_card_2},
+    )
+    assert conflict_res.status_code == 409
+
+    # 3. Explicit reschedule to Neurology slot releases slot_card_1 back to available
+    resched_res = api_client.patch(
+        f"/api/v1/appointments/{appt_code}",
+        json={"slot_id": slot_neuro_1},
+    )
+    assert resched_res.status_code == 200
+    resched_body = resched_res.json()
+    assert resched_body["slot_id"] == slot_neuro_1
+    assert resched_body["doctor"]["full_name"] == "Dr. Sita Adhikari"
+    assert resched_body["department"]["name"] == "Neurology"
+
+    card_after = api_client.get("/api/v1/doctors/1/slots").json()["slots"]
+    slot_1_after = next(s for s in card_after if s["id"] == slot_card_1)
+    assert slot_1_after["status"] == "available"
+
+    # 4. Auto-assign reschedule by department_name only releases slot_neuro_1 back to available
+    auto_res = api_client.patch(
+        f"/api/v1/appointments/{appt_code}",
+        json={"department_name": "Orthopaedic Surgery"},
+    )
+    assert auto_res.status_code == 200
+    auto_body = auto_res.json()
+    assert auto_body["auto_assigned"] is True
+    assert auto_body["department"]["name"] == "Orthopaedic Surgery"
+    assert auto_body["doctor"]["full_name"] == "Dr. Bikram Gurung"
+
+    neuro_after = api_client.get("/api/v1/doctors/2/slots").json()["slots"]
+    assert neuro_after[0]["status"] == "available"
+
+    # 5. Error validations: empty body -> 422, missing code -> 404, completed -> 400, cancelled -> 400
+    assert api_client.patch(f"/api/v1/appointments/{appt_code}", json={}).status_code == 422
+    assert (
+        api_client.patch(
+            "/api/v1/appointments/APT-99999", json={"reason_for_visit": "Check"}
+        ).status_code
+        == 404
+    )
+    assert (
+        api_client.patch(
+            "/api/v1/appointments/APT-00001", json={"reason_for_visit": "Cannot edit completed"}
+        ).status_code
+        == 400
+    )
+
+    cancel_res = api_client.post(
+        f"/api/v1/appointments/{appt_code}/cancel",
+        json={"reason": "Closing test booking"},
+    )
+    assert cancel_res.status_code == 200
+    assert (
+        api_client.patch(
+            f"/api/v1/appointments/{appt_code}",
+            json={"reason_for_visit": "Cannot edit cancelled"},
+        ).status_code
+        == 400
+    )

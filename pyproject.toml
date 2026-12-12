@@ -1,0 +1,34 @@
+[project]
+name = "mock-data-generator"
+version = "1.0.0"
+description = "Multi-domain synthetic mock data generator (Hospital OPD and future domains)"
+readme = "hospital_data/README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "SQLAlchemy>=2.0.0,<3.0.0",
+    "python-dotenv>=1.0.0",
+    "psycopg2-binary>=2.9.9",
+    "PyMySQL>=1.1.0",
+    "cryptography>=42.0.0",
+    "beautifulsoup4>=4.12.0",
+    "reportlab>=4.2.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0",
+    "pytest>=8.0.0",
+]
+
+[project.optional-dependencies]
+sqlsrv = [
+    "pyodbc>=5.1.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

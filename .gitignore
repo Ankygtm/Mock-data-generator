@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Environment files
+.env
+
+# IDE & OS metadata
+.idea/
+.pytest_cache/
+.DS_Store
+
+# Local databases & generated transient artifacts
+*.db
+*.sqlite3
+hospital_data/output/confirmations/
+hospital_data/output/*.xlsx
+
