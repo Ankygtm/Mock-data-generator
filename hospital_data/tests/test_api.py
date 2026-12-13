@@ -1472,3 +1472,233 @@ def test_update_appointment_reschedule_metadata_and_auto_assign(api_client: Test
         ).status_code
         == 400
     )
+
+
+def test_triage_returns_department_lists_for_user_selection(
+    api_client: TestClient, tmp_path: Path
+) -> None:
+    expected_available = [
+        "Cardiology",
+        "Gastroenterology, Hepatology and Endoscopy",
+        "Neurology",
+        "Orthopaedic Surgery",
+    ]
+
+    # 1. Single-symptom triage returns ranked recommended_departments and full available_departments
+    res_single = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"symptoms": "I have chest pain"},
+    )
+    assert res_single.status_code == 200
+    b_single = res_single.json()
+    assert [d["name"] for d in b_single["recommended_departments"]] == ["Cardiology"]
+    assert b_single["recommended_departments"][0] == b_single["recommended_department"]
+    assert [d["name"] for d in b_single["available_departments"]] == expected_available
+    assert all(
+        d["available_future_slots"] > 0 and d["active_doctor_count"] > 0
+        for d in b_single["available_departments"]
+    )
+
+    # 2. Multi-symptom triage returns all matching departments ranked in recommended_departments
+    res_multi = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"symptoms": "I have chest pain and migraine"},
+    )
+    assert res_multi.status_code == 200
+    b_multi = res_multi.json()
+    rec_names = [d["name"] for d in b_multi["recommended_departments"]]
+    assert rec_names == ["Cardiology", "Neurology"]
+    assert b_multi["recommended_department"] == b_multi["recommended_departments"][0]
+    assert set(b_multi["matched_symptoms"]) >= {"chest pain", "migraine"}
+    assert [d["name"] for d in b_multi["available_departments"]] == expected_available
+
+    # 3. Direct doctor_preference & department_preference populate recommended_departments and available_departments
+    res_doc = api_client.post("/api/v1/triage/recommend", json={"doctor_name": "Dr. Sharma"})
+    assert res_doc.status_code == 200
+    assert [d["name"] for d in res_doc.json()["recommended_departments"]] == ["Cardiology"]
+    assert [d["name"] for d in res_doc.json()["available_departments"]] == expected_available
+
+    res_dept = api_client.post("/api/v1/triage/recommend", json={"department_name": "cardiologist"})
+    assert res_dept.status_code == 200
+    assert [d["name"] for d in res_dept.json()["recommended_departments"]] == ["Cardiology"]
+    assert [d["name"] for d in res_dept.json()["available_departments"]] == expected_available
+
+    # 4. Unmatched doctor or department still returns available_departments so the user can choose
+    res_miss_dept = api_client.post(
+        "/api/v1/triage/recommend", json={"department_name": "Ophthalmology"}
+    )
+    assert res_miss_dept.status_code == 200
+    assert res_miss_dept.json()["recommended_department"] is None
+    assert res_miss_dept.json()["recommended_departments"] == []
+    assert [d["name"] for d in res_miss_dept.json()["available_departments"]] == expected_available
+
+    res_miss_doc = api_client.post(
+        "/api/v1/triage/recommend", json={"doctor_name": "Dr. Nonexistent"}
+    )
+    assert res_miss_doc.status_code == 200
+    assert res_miss_doc.json()["recommended_department"] is None
+    assert res_miss_doc.json()["recommended_departments"] == []
+    assert [d["name"] for d in res_miss_doc.json()["available_departments"]] == expected_available
+
+    # 5. Isolated fixture with multiple prefix matches & a 0-slot department
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    marker = "TEST_TRIAGE_LISTS"
+    day_1 = date.today() + timedelta(days=2)
+    empty_day = date.today() + timedelta(days=12)
+
+    with SessionLocal() as db:
+        dept_card = Department(
+            department_code="NMC-DEPT-301",
+            name="Cardiology",
+            description="Heart care.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_cvts = Department(
+            department_code="NMC-DEPT-302",
+            name="Cardio Vascular and Thoracic Surgery",
+            description="Cardiac surgery.",
+            is_active=True,
+            data_source=marker,
+        )
+        dept_derm = Department(
+            department_code="NMC-DEPT-303",
+            name="Dermatology",
+            description="Skin care (0 slots).",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([dept_card, dept_cvts, dept_derm])
+        db.flush()
+
+        doc_card = Doctor(
+            doctor_code="NMC-DOC-301",
+            full_name="Dr. Cardio One",
+            department_id=dept_card.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD, DM",
+            years_of_experience=12,
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_cvts = Doctor(
+            doctor_code="NMC-DOC-302",
+            full_name="Dr. CVTS One",
+            department_id=dept_cvts.id,
+            specialization="Cardiothoracic Surgery",
+            qualification="MBBS, MS, MCh",
+            years_of_experience=15,
+            consultation_fee_npr=Decimal("1500.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_derm = Doctor(
+            doctor_code="NMC-DOC-303",
+            full_name="Dr. Derm Zero",
+            department_id=dept_derm.id,
+            specialization="Dermatology",
+            qualification="MBBS, MD",
+            years_of_experience=8,
+            consultation_fee_npr=Decimal("900.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add_all([doc_card, doc_cvts, doc_derm])
+        db.flush()
+
+        for idx, (doc, sl_status) in enumerate(
+            [(doc_card, "available"), (doc_cvts, "available"), (doc_derm, "booked")],
+            start=1,
+        ):
+            sc = DoctorSchedule(
+                schedule_code=f"SCH-T{idx:03d}",
+                doctor_id=doc.id,
+                department_id=doc.department_id,
+                day_of_week=day_1.weekday(),
+                day_name=day_1.strftime("%A"),
+                session_type="morning",
+                opd_start_time=time(9, 0),
+                opd_end_time=time(11, 0),
+                slot_duration_minutes=30,
+                is_working_day=True,
+                is_reduced_hours=False,
+                effective_from=day_1 - timedelta(days=1),
+                effective_to=day_1 + timedelta(days=1),
+                data_source=marker,
+            )
+            db.add(sc)
+            db.flush()
+            db.add(
+                AppointmentSlot(
+                    slot_code=f"SLT-T{idx:04d}",
+                    schedule_id=sc.id,
+                    doctor_id=doc.id,
+                    department_id=doc.department_id,
+                    slot_date=day_1,
+                    start_time=time(9, 0),
+                    end_time=time(9, 30),
+                    session_type="morning",
+                    slot_duration_minutes=30,
+                    status=sl_status,
+                    data_source=marker,
+                )
+            )
+        db.commit()
+
+    app = create_app(engine=engine, confirmations_dir=tmp_path / "confirmations")
+    with TestClient(app) as client:
+        # Prefix match returns both matching bookable departments while excluding 0-slot Dermatology
+        res_prefix = client.post("/api/v1/triage/recommend", json={"department_name": "cardio"})
+        assert res_prefix.status_code == 200
+        bp = res_prefix.json()
+        assert [d["name"] for d in bp["recommended_departments"]] == [
+            "Cardiology",
+            "Cardio Vascular and Thoracic Surgery",
+        ]
+        assert bp["recommended_department"]["name"] == "Cardiology"
+        assert [d["name"] for d in bp["available_departments"]] == [
+            "Cardio Vascular and Thoracic Surgery",
+            "Cardiology",
+        ]
+
+        # Requesting 0-slot Dermatology returns empty recommended_departments but lists bookable ones
+        res_zero = client.post("/api/v1/triage/recommend", json={"department_name": "Dermatology"})
+        assert res_zero.status_code == 200
+        bz = res_zero.json()
+        assert bz["recommended_department"] is None
+        assert bz["recommended_departments"] == []
+        assert [d["name"] for d in bz["available_departments"]] == [
+            "Cardio Vascular and Thoracic Surgery",
+            "Cardiology",
+        ]
+
+        # Date with zero available slots returns empty lists for both
+        res_empty = client.post(
+            "/api/v1/triage/recommend",
+            json={"department_name": "Cardiology", "preferred_date": empty_day.isoformat()},
+        )
+        assert res_empty.status_code == 200
+        be = res_empty.json()
+        assert be["recommended_department"] is None
+        assert be["recommended_departments"] == []
+        assert be["available_departments"] == []
+
+    engine.dispose()

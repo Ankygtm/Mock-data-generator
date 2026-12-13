@@ -306,7 +306,7 @@ Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
 | Step | Method & Endpoint | Purpose |
 | --- | --- | --- |
 | Health | `GET /api/v1/health` | Database connectivity & active connection check |
-| 1–2 | `POST /api/v1/triage/recommend` | Symptom triage, department preference, or doctor lookup recommending only doctors & departments with available slots (non-diagnostic) |
+| 1–2 | `POST /api/v1/triage/recommend` | Symptom triage, department preference, or doctor lookup returning `recommended_department`, ranked `recommended_departments`, `available_departments` (all bookable departments so the user can choose), and `recommended_doctors` (non-diagnostic) |
 | 3 | `GET /api/v1/departments`, `GET /api/v1/departments/{id}/slots` | Department list & department-wise slot availability |
 | 3 | `GET /api/v1/doctors`, `GET /api/v1/doctors/{id}`, `GET /api/v1/doctors/{id}/slots` | Doctor profiles, schedules, & doctor-wise slot availability |
 | 4 | `POST /api/v1/patients/lookup`, `GET /api/v1/patients/{id}` | Existing patient lookup (requires `phone_number` + `date_of_birth`/`dob`) with medical histories, allergies & medications |

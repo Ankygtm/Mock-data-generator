@@ -150,6 +150,14 @@ class TriageResponse(BaseModel):
     matched_by: Literal["doctor_preference", "department_preference", "symptom_triage"]
     disclaimer: str
     recommended_department: Optional[DepartmentOut] = None
+    recommended_departments: list[DepartmentOut] = Field(
+        default_factory=list,
+        description="Ranked list of matched/recommended departments that currently have available slots.",
+    )
+    available_departments: list[DepartmentOut] = Field(
+        default_factory=list,
+        description="All active departments with available slots for the requested timeframe so the user can choose.",
+    )
     matched_symptoms: list[str] = Field(default_factory=list)
     recommended_doctors: list[RecommendedDoctorOut] = Field(default_factory=list)
     message: str

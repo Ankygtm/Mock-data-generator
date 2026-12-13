@@ -156,34 +156,61 @@ def _get_db(request: Request) -> Iterator[Session]:
         session.close()
 
 
+def _departments_to_out(
+    session: Session,
+    depts: list[Department],
+    ref_date: date,
+    target_date: Optional[date] = None,
+) -> list[DepartmentOut]:
+    """Serialize departments in batch with active doctor and bookable slot counts."""
+    if not depts:
+        return []
+    dept_ids = [d.id for d in depts]
+    doc_rows = session.execute(
+        select(Doctor.department_id, func.count(Doctor.id))
+        .where(Doctor.department_id.in_(dept_ids), Doctor.is_active.is_(True))
+        .group_by(Doctor.department_id)
+    ).all()
+    doc_counts = {int(did): int(cnt or 0) for did, cnt in doc_rows}
+
+    booked_slot_ids_subq = select(Appointment.slot_id).where(
+        Appointment.booking_status != "cancelled"
+    )
+    slot_date_filter = (
+        AppointmentSlot.slot_date == target_date
+        if target_date is not None
+        else AppointmentSlot.slot_date >= ref_date
+    )
+    slot_rows = session.execute(
+        select(AppointmentSlot.department_id, func.count(AppointmentSlot.id))
+        .join(Doctor, AppointmentSlot.doctor_id == Doctor.id)
+        .where(
+            AppointmentSlot.department_id.in_(dept_ids),
+            Doctor.is_active.is_(True),
+            AppointmentSlot.status == "available",
+            slot_date_filter,
+            ~AppointmentSlot.id.in_(booked_slot_ids_subq),
+        )
+        .group_by(AppointmentSlot.department_id)
+    ).all()
+    slot_counts = {int(did): int(cnt or 0) for did, cnt in slot_rows}
+
+    return [
+        DepartmentOut(
+            id=dept.id,
+            department_code=dept.department_code,
+            name=dept.name,
+            description=dept.description,
+            is_active=dept.is_active,
+            active_doctor_count=doc_counts.get(dept.id, 0),
+            available_future_slots=slot_counts.get(dept.id, 0),
+        )
+        for dept in depts
+    ]
+
+
 def _department_to_out(session: Session, dept: Department, ref_date: date) -> DepartmentOut:
-    doc_cnt = (
-        session.execute(
-            select(func.count(Doctor.id)).where(
-                Doctor.department_id == dept.id, Doctor.is_active.is_(True)
-            )
-        ).scalar_one()
-        or 0
-    )
-    avail_cnt = (
-        session.execute(
-            select(func.count(AppointmentSlot.id)).where(
-                AppointmentSlot.department_id == dept.id,
-                AppointmentSlot.slot_date >= ref_date,
-                AppointmentSlot.status == "available",
-            )
-        ).scalar_one()
-        or 0
-    )
-    return DepartmentOut(
-        id=dept.id,
-        department_code=dept.department_code,
-        name=dept.name,
-        description=dept.description,
-        is_active=dept.is_active,
-        active_doctor_count=int(doc_cnt),
-        available_future_slots=int(avail_cnt),
-    )
+    return _departments_to_out(session, [dept], ref_date)[0]
 
 
 def _doctor_to_summary(doc: Doctor, dept_name: str) -> DoctorSummaryOut:
@@ -529,8 +556,15 @@ def create_app(
         active_depts = list(
             db.execute(select(Department).where(Department.is_active.is_(True))).scalars().all()
         )
-        bookable_depts = [d for d in active_depts if d.id in dept_ids_with_slots]
+        bookable_depts = sorted(
+            (d for d in active_depts if d.id in dept_ids_with_slots),
+            key=lambda d: (d.name.lower(), d.id),
+        )
         bookable_dept_by_id = {d.id: d for d in bookable_depts}
+        available_departments_out = _departments_to_out(
+            db, bookable_depts, today, target_date=target_date
+        )
+        dept_out_by_id = {d.id: d for d in available_departments_out}
 
         # Case A: Patient requested a specific doctor by name
         if payload.doctor_name and payload.doctor_name.strip():
@@ -576,20 +610,23 @@ def create_app(
                     matched_by="doctor_preference",
                     disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
                     recommended_department=None,
+                    recommended_departments=[],
+                    available_departments=available_departments_out,
                     matched_symptoms=[],
                     recommended_doctors=[],
                     message=(
                         f"No active doctor matching '{q_name}' currently has available appointment slots. "
-                        "Please try another doctor, date, or department."
+                        "Please try another doctor, date, or choose from available_departments."
                     ),
                 )
-            primary_dept = bookable_dept_by_id.get(recs[0].doctor.department_id)
+            rec_dept_ids = list(dict.fromkeys(r.doctor.department_id for r in recs))
+            rec_depts_out = [dept_out_by_id[did] for did in rec_dept_ids if did in dept_out_by_id]
             return TriageResponse(
                 matched_by="doctor_preference",
                 disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
-                recommended_department=_department_to_out(db, primary_dept, today)
-                if primary_dept
-                else None,
+                recommended_department=rec_depts_out[0] if rec_depts_out else None,
+                recommended_departments=rec_depts_out,
+                available_departments=available_departments_out,
                 matched_symptoms=[],
                 recommended_doctors=recs,
                 message=f"Found {len(recs)} doctor(s) matching '{q_name}' with available slots.",
@@ -598,41 +635,50 @@ def create_app(
         # Case B: Patient requested a department directly
         if payload.department_name and payload.department_name.strip():
             q_dept = payload.department_name.strip()
-            matched_dept: Optional[Department] = None
-            if dept_ids_with_slots:
-                matched_dept = db.execute(
-                    select(Department)
-                    .where(
-                        Department.is_active.is_(True),
-                        Department.id.in_(dept_ids_with_slots),
-                        Department.name.ilike(f"%{q_dept}%"),
-                    )
-                    .order_by(Department.id.asc())
-                    .limit(1)
-                ).scalar_one_or_none()
-
-                if matched_dept is None:
+            q_low = q_dept.lower()
+            matched_depts: list[Department] = []
+            if bookable_depts:
+                direct_ranked: list[tuple[int, int, Department]] = []
+                for d in bookable_depts:
+                    d_low = d.name.lower()
+                    if d_low == q_low:
+                        direct_ranked.append((0, d.id, d))
+                    elif d_low.startswith(q_low):
+                        direct_ranked.append((1, d.id, d))
+                    elif q_low in d_low:
+                        direct_ranked.append((2, d.id, d))
+                if direct_ranked:
+                    direct_ranked.sort(key=lambda item: (item[0], item[1]))
+                    matched_depts = [item[2] for item in direct_ranked]
+                else:
                     # Fallback token match (e.g. "cardiologist" -> "Cardiology")
-                    tokens = [t for t in re.split(r"[^a-z0-9]+", q_dept.lower()) if len(t) >= 4]
+                    tokens = [t for t in re.split(r"[^a-z0-9]+", q_low) if len(t) >= 4]
+                    token_ranked: list[tuple[int, int, int, Department]] = []
                     for d in bookable_depts:
                         d_low = d.name.lower()
                         if any(t[:5] in d_low for t in tokens):
-                            matched_dept = d
-                            break
+                            prefix_rank = 0 if any(d_low.startswith(t[:5]) for t in tokens) else 1
+                            token_ranked.append((prefix_rank, len(d.name), d.id, d))
+                    if token_ranked:
+                        token_ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+                        matched_depts = [item[3] for item in token_ranked]
 
-            if matched_dept is None:
+            if not matched_depts:
                 return TriageResponse(
                     matched_by="department_preference",
                     disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
                     recommended_department=None,
+                    recommended_departments=[],
+                    available_departments=available_departments_out,
                     matched_symptoms=[],
                     recommended_doctors=[],
                     message=(
                         f"No active department with available appointment slots matched '{q_dept}'. "
-                        "List /api/v1/departments to see available specialties."
+                        "Please choose from available_departments or list /api/v1/departments to see available specialties."
                     ),
                 )
 
+            matched_dept = matched_depts[0]
             docs = list(
                 db.execute(
                     select(Doctor)
@@ -650,14 +696,19 @@ def create_app(
                     matched_by="department_preference",
                     disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
                     recommended_department=None,
+                    recommended_departments=[],
+                    available_departments=available_departments_out,
                     matched_symptoms=[],
                     recommended_doctors=[],
                     message=f"No doctors in {matched_dept.name} currently have available appointment slots.",
                 )
+            rec_depts_out = [dept_out_by_id[d.id] for d in matched_depts if d.id in dept_out_by_id]
             return TriageResponse(
                 matched_by="department_preference",
                 disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
-                recommended_department=_department_to_out(db, matched_dept, today),
+                recommended_department=rec_depts_out[0] if rec_depts_out else None,
+                recommended_departments=rec_depts_out,
+                available_departments=available_departments_out,
                 matched_symptoms=[],
                 recommended_doctors=recs,
                 message=f"Showing specialists in {matched_dept.name} and their upcoming available slots.",
@@ -669,6 +720,8 @@ def create_app(
                 matched_by="symptom_triage",
                 disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
                 recommended_department=None,
+                recommended_departments=[],
+                available_departments=[],
                 matched_symptoms=[],
                 recommended_doctors=[],
                 message="No departments or doctors currently have available appointment slots for the requested timeframe.",
@@ -720,9 +773,23 @@ def create_app(
         active_matched = exact_matched_by_dept if exact_dept_scores else token_matched_by_dept
 
         if active_scores:
-            best_dept_id = max(active_scores, key=lambda did: active_scores[did])
-            best_dept = bookable_dept_by_id[best_dept_id]
-            matched_kws = list(dict.fromkeys(active_matched.get(best_dept_id, [])))
+            ranked_dept_ids = sorted(
+                active_scores.keys(),
+                key=lambda did: (-active_scores[did], did),
+            )
+            matched_depts = [
+                bookable_dept_by_id[did]
+                for did in ranked_dept_ids
+                if did in bookable_dept_by_id
+            ]
+            best_dept = matched_depts[0]
+            matched_kws = list(
+                dict.fromkeys(
+                    kw
+                    for did in ranked_dept_ids
+                    for kw in active_matched.get(did, [])
+                )
+            )
         else:
             # Safe general medicine / internal medicine fallback among departments with slots
             best_dept = next(
@@ -731,10 +798,12 @@ def create_app(
                     for d in bookable_depts
                     if "internal medicine" in d.name.lower() or "general medicine" in d.name.lower()
                 ),
-                bookable_depts[0],
+                min(bookable_depts, key=lambda d: d.id),
             )
+            matched_depts = [best_dept]
             matched_kws = []
 
+        rec_depts_out = [dept_out_by_id[d.id] for d in matched_depts if d.id in dept_out_by_id]
         docs = list(
             db.execute(
                 select(Doctor)
@@ -747,15 +816,19 @@ def create_app(
             ).scalars().all()
         )
         recs = _build_recommended_doctors(docs, {best_dept.id: best_dept})
+        dept_names_summary = ", ".join(d.name for d in rec_depts_out) or best_dept.name
         return TriageResponse(
             matched_by="symptom_triage",
             disclaimer=NON_DIAGNOSTIC_DISCLAIMER,
-            recommended_department=_department_to_out(db, best_dept, today),
+            recommended_department=rec_depts_out[0] if rec_depts_out else None,
+            recommended_departments=rec_depts_out,
+            available_departments=available_departments_out,
             matched_symptoms=matched_kws,
             recommended_doctors=recs,
             message=(
-                f"Based on the described symptoms, {best_dept.name} is suggested for consultation. "
-                "Please review the available doctors and timings below."
+                f"Based on the described symptoms, {dept_names_summary} "
+                f"{'are' if len(rec_depts_out) > 1 else 'is'} suggested for consultation. "
+                "Please review the available doctors and timings below or choose another department from the list."
             ),
         )
 
@@ -785,7 +858,7 @@ def create_app(
         )
         return DepartmentListResponse(
             total=int(total),
-            items=[_department_to_out(db, d, today) for d in rows],
+            items=_departments_to_out(db, rows, today),
         )
 
     @fastapi_app.get(
