@@ -8,6 +8,7 @@ from typing import Tuple, Type
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
@@ -1175,8 +1176,96 @@ class HealthPackage(Base):
     )
 
 
+class UserAccount(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "user_type IN ('stakeholder', 'doctor', 'customer')",
+            name="ck_users_user_type",
+        ),
+        {
+            "comment": "Portal and website user accounts for stakeholder, doctor, and customer roles.",
+        },
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True, comment="Surrogate primary key.")
+    user_code = Column(
+        String(20),
+        unique=True,
+        nullable=False,
+        index=True,
+        comment="Business user identifier (e.g., USR-0001).",
+    )
+    name = Column(
+        String(120),
+        nullable=False,
+        comment="Display full name for portal, customer views, and AI assistant context.",
+    )
+    username = Column(
+        String(80),
+        unique=True,
+        nullable=False,
+        index=True,
+        comment="Unique login username.",
+    )
+    email = Column(
+        String(160),
+        unique=True,
+        nullable=False,
+        index=True,
+        comment="Unique login email address.",
+    )
+    password_hash = Column(
+        String(255),
+        nullable=False,
+        comment="PBKDF2-SHA256 salted password hash.",
+    )
+    user_type = Column(
+        String(20),
+        nullable=False,
+        index=True,
+        comment="User role: stakeholder, doctor, or customer.",
+    )
+    doctor_id = Column(
+        Integer,
+        ForeignKey("doctors.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="Linked doctor row when user_type='doctor'.",
+    )
+    patient_id = Column(
+        Integer,
+        ForeignKey("patients.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="Linked patient row when user_type='customer'.",
+    )
+    is_active = Column(
+        Boolean,
+        nullable=False,
+        default=True,
+        comment="Whether this account is active for login.",
+    )
+    data_source = Column(
+        String(64),
+        nullable=False,
+        index=True,
+        comment="Dataset origin marker for safe demo-only isolation.",
+    )
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=utc_now_naive,
+        comment="UTC timestamp when the account was created.",
+    )
+
+    doctor = relationship("Doctor")
+    patient = relationship("Patient")
+
+
 # Child-to-parent order for safe demo-only deletion
 DELETE_ORDER: Tuple[Type[Base], ...] = (
+    UserAccount,
     LabOrder,
     Prescription,
     Diagnosis,
@@ -1207,4 +1296,5 @@ MODEL_ORDER: Tuple[Type[Base], ...] = (
     LabOrder,
     SymptomDepartmentMapping,
     HealthPackage,
+    UserAccount,
 )

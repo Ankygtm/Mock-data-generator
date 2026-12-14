@@ -22,6 +22,12 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from hospital_data.api.auth import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+)
 from hospital_data.api.pdf_confirmation import generate_appointment_confirmation_pdf
 from hospital_data.api.schemas import (
     AppointmentCancelRequest,
@@ -33,6 +39,9 @@ from hospital_data.api.schemas import (
     AppointmentPreviewRequest,
     AppointmentPreviewResponse,
     AppointmentUpdateRequest,
+    AuthLoginRequest,
+    AuthRegisterRequest,
+    AuthResponse,
     DateRangeOut,
     DepartmentListResponse,
     DepartmentOpdStatsOut,
@@ -57,6 +66,7 @@ from hospital_data.api.schemas import (
     OpdVisitConfirmRequest,
     OpdVisitDetailOut,
     OpdVisitIntelligenceOut,
+    OpdVisitListResponse,
     OpdVisitRevenueOut,
     PatientClinicalSummaryResponse,
     PatientCreateRequest,
@@ -76,6 +86,9 @@ from hospital_data.api.schemas import (
     SlotOut,
     TriageRequest,
     TriageResponse,
+    UserListResponse,
+    UserOut,
+    UserType,
 )
 from hospital_data.config import BASE_DIR, GeneratorConfig, get_hospital_connection_config
 from hospital_data.database import get_hospital_engine, get_session_factory, init_schema
@@ -93,6 +106,7 @@ from hospital_data.models import (
     PatientMedicalHistory,
     Prescription,
     SymptomDepartmentMapping,
+    UserAccount,
     utc_now_naive,
 )
 from hospital_data.seed_data import parse_nepal_location
@@ -3840,6 +3854,301 @@ def create_app(
                 by_area=by_area,
                 top_location=by_municipality[0].municipality if by_municipality else None,
             ),
+        )
+
+    # ------------------------------------------------------------------
+    # OPD Visits List (Stakeholder & Doctor Portals)
+    # ------------------------------------------------------------------
+    @fastapi_app.get(
+        "/api/v1/opd-visits",
+        response_model=OpdVisitListResponse,
+        tags=["6. Doctor Consultation & Prescriptions"],
+        description="List OPD visits filtered by doctor, patient, department, status, date range, or search text.",
+    )
+    def list_opd_visits(
+        doctor_id: Optional[int] = Query(default=None, ge=1),
+        patient_id: Optional[int] = Query(default=None, ge=1),
+        department_id: Optional[int] = Query(default=None, ge=1),
+        visit_status: Optional[str] = Query(default=None),
+        start_date: Optional[date] = Query(default=None),
+        end_date: Optional[date] = Query(default=None),
+        search: Optional[str] = Query(default=None),
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        db: Session = Depends(_get_db),
+    ) -> OpdVisitListResponse:
+        if start_date and end_date and start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="start_date cannot be after end_date.",
+            )
+        stmt = (
+            select(OpdVisit, Appointment, Patient, Doctor, Department)
+            .join(Appointment, OpdVisit.appointment_id == Appointment.id)
+            .join(Patient, OpdVisit.patient_id == Patient.id)
+            .join(Doctor, OpdVisit.doctor_id == Doctor.id)
+            .join(Department, OpdVisit.department_id == Department.id)
+        )
+        if doctor_id is not None:
+            stmt = stmt.where(OpdVisit.doctor_id == doctor_id)
+        if patient_id is not None:
+            stmt = stmt.where(OpdVisit.patient_id == patient_id)
+        if department_id is not None:
+            stmt = stmt.where(OpdVisit.department_id == department_id)
+        if visit_status and visit_status.strip().lower() != "all":
+            stmt = stmt.where(OpdVisit.visit_status == visit_status.strip().lower())
+        if start_date is not None:
+            stmt = stmt.where(OpdVisit.visit_date >= start_date)
+        if end_date is not None:
+            stmt = stmt.where(OpdVisit.visit_date <= end_date)
+        if search and search.strip():
+            pattern = f"%{search.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    OpdVisit.visit_code.ilike(pattern),
+                    Appointment.appointment_code.ilike(pattern),
+                    Patient.full_name.ilike(pattern),
+                    Patient.patient_code.ilike(pattern),
+                    Doctor.full_name.ilike(pattern),
+                    Department.name.ilike(pattern),
+                    OpdVisit.chief_complaint.ilike(pattern),
+                )
+            )
+
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one() or 0
+        rows = db.execute(
+            stmt.order_by(OpdVisit.visit_date.desc(), OpdVisit.id.desc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        items = [
+            _build_visit_detail_out(db, visit, appt, pat, doc, dept)
+            for visit, appt, pat, doc, dept in rows
+        ]
+        return OpdVisitListResponse(total=int(total), items=items)
+
+    # ------------------------------------------------------------------
+    # Users & Authentication (Stakeholder, Doctor, Customer)
+    # ------------------------------------------------------------------
+    def _user_to_out(db: Session, user: UserAccount) -> UserOut:
+        doc: Optional[Doctor] = db.get(Doctor, user.doctor_id) if user.doctor_id else None
+        dept: Optional[Department] = (
+            db.get(Department, doc.department_id) if doc is not None else None
+        )
+        pat: Optional[Patient] = db.get(Patient, user.patient_id) if user.patient_id else None
+        return UserOut(
+            id=user.id,
+            user_code=user.user_code,
+            name=user.name,
+            username=user.username,
+            email=user.email,
+            user_type=user.user_type,  # type: ignore[arg-type]
+            doctor_id=doc.id if doc else None,
+            doctor_code=doc.doctor_code if doc else None,
+            doctor_name=doc.full_name if doc else None,
+            department_id=dept.id if dept else None,
+            department_name=dept.name if dept else None,
+            patient_id=pat.id if pat else None,
+            patient_code=pat.patient_code if pat else None,
+            is_active=user.is_active,
+        )
+
+    def _get_current_user_from_request(request: Request, db: Session) -> UserAccount:
+        auth_header = (request.headers.get("authorization") or "").strip()
+        if not auth_header.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid Authorization bearer token.",
+            )
+        token = auth_header[7:].strip()
+        payload = decode_access_token(token)
+        if payload is None or not payload.get("sub"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session token is invalid or has expired.",
+            )
+        user = db.get(UserAccount, int(payload["sub"]))
+        if user is None or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User account not found or inactive.",
+            )
+        return user
+
+    @fastapi_app.post(
+        "/api/v1/auth/login",
+        response_model=AuthResponse,
+        tags=["8. Users & Authentication"],
+        description="Authenticate a stakeholder, doctor, or customer user via username or email.",
+    )
+    def login_user(
+        payload: AuthLoginRequest,
+        db: Session = Depends(_get_db),
+    ) -> AuthResponse:
+        ident = payload.identifier.strip().lower()
+        user = db.execute(
+            select(UserAccount).where(
+                or_(
+                    func.lower(UserAccount.username) == ident,
+                    func.lower(UserAccount.email) == ident,
+                )
+            )
+        ).scalar_one_or_none()
+        if user is None or not verify_password(payload.password, user.password_hash):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username/email or password.",
+            )
+        if not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This user account has been deactivated.",
+            )
+        if payload.expected_user_type and user.user_type != payload.expected_user_type:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Account '{user.username}' belongs to role '{user.user_type}', "
+                    f"not '{payload.expected_user_type}'."
+                ),
+            )
+        token = create_access_token(user.id, user.user_type, user.username)
+        return AuthResponse(access_token=token, user=_user_to_out(db, user))
+
+    @fastapi_app.post(
+        "/api/v1/auth/register",
+        response_model=AuthResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["8. Users & Authentication"],
+        description="Register a portal/website user account (links or creates patient record for customer accounts).",
+    )
+    def register_user(
+        payload: AuthRegisterRequest,
+        request: Request,
+        db: Session = Depends(_get_db),
+    ) -> AuthResponse:
+        cleaned_username = payload.username.strip().lower()
+        cleaned_email = payload.email.strip().lower()
+        if "@" not in cleaned_email:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Please enter a valid email address.",
+            )
+        existing = db.execute(
+            select(UserAccount.id).where(
+                or_(
+                    func.lower(UserAccount.username) == cleaned_username,
+                    func.lower(UserAccount.email) == cleaned_email,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this username or email already exists.",
+            )
+
+        marker = getattr(request.app.state, "marker", "DEMO_SYNTHETIC_HOSPITAL_OPD")
+        linked_patient_id: Optional[int] = None
+        try:
+            if payload.user_type == "customer":
+                matched_pat = db.execute(
+                    select(Patient).where(func.lower(Patient.email) == cleaned_email)
+                ).scalar_one_or_none()
+                if matched_pat is not None:
+                    linked_patient_id = matched_pat.id
+                elif (
+                    payload.phone_number
+                    and payload.date_of_birth
+                    and payload.gender
+                    and payload.address
+                ):
+                    canonical_phone = _canonicalize_nepal_phone(payload.phone_number.strip())
+                    muni, area = parse_nepal_location(payload.address)
+                    new_pat = Patient(
+                        patient_code=_next_code(db, Patient, "patient_code", "PAT", 4),
+                        full_name=payload.name.strip(),
+                        date_of_birth=payload.date_of_birth,
+                        gender=payload.gender,
+                        phone_number=canonical_phone,
+                        email=cleaned_email,
+                        address=payload.address.strip(),
+                        municipality=muni,
+                        location_area=area,
+                        blood_group="Unknown",
+                        registration_date=date.today(),
+                        registration_type="new",
+                        data_source=marker,
+                    )
+                    db.add(new_pat)
+                    db.flush()
+                    linked_patient_id = new_pat.id
+
+            user = UserAccount(
+                user_code=_next_code(db, UserAccount, "user_code", "USR", 4),
+                name=payload.name.strip(),
+                username=cleaned_username,
+                email=cleaned_email,
+                password_hash=hash_password(payload.password, iterations=100_000),
+                user_type=payload.user_type,
+                patient_id=linked_patient_id,
+                is_active=True,
+                data_source=marker,
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+        except Exception:
+            db.rollback()
+            raise
+
+        token = create_access_token(user.id, user.user_type, user.username)
+        return AuthResponse(access_token=token, user=_user_to_out(db, user))
+
+    @fastapi_app.get(
+        "/api/v1/auth/me",
+        response_model=UserOut,
+        tags=["8. Users & Authentication"],
+        description="Return the currently authenticated user profile from the Bearer token.",
+    )
+    def get_current_user_profile(
+        request: Request,
+        db: Session = Depends(_get_db),
+    ) -> UserOut:
+        user = _get_current_user_from_request(request, db)
+        return _user_to_out(db, user)
+
+    @fastapi_app.get(
+        "/api/v1/users",
+        response_model=UserListResponse,
+        tags=["8. Users & Authentication"],
+        description="List portal and website users filtered optionally by user_type or search query.",
+    )
+    def list_users(
+        user_type: Optional[UserType] = Query(default=None),
+        search: Optional[str] = Query(default=None),
+        limit: int = Query(default=20, ge=1, le=100),
+        db: Session = Depends(_get_db),
+    ) -> UserListResponse:
+        stmt = select(UserAccount)
+        if user_type is not None:
+            stmt = stmt.where(UserAccount.user_type == user_type)
+        if search and search.strip():
+            pat = f"%{search.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    UserAccount.name.ilike(pat),
+                    UserAccount.username.ilike(pat),
+                    UserAccount.email.ilike(pat),
+                )
+            )
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one() or 0
+        users = list(
+            db.execute(stmt.order_by(UserAccount.id.asc()).limit(limit)).scalars().all()
+        )
+        return UserListResponse(
+            total=int(total),
+            items=[_user_to_out(db, u) for u in users],
         )
 
     return fastapi_app

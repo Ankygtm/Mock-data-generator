@@ -35,6 +35,7 @@ from hospital_data.models import (
     PatientMedicalHistory,
     Prescription,
     SymptomDepartmentMapping,
+    UserAccount,
 )
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
     lab_orders = _fetch_demo_rows(session, LabOrder, marker)
     mappings = _fetch_demo_rows(session, SymptomDepartmentMapping, marker)
     health_packages = _fetch_demo_rows(session, HealthPackage, marker)
+    users = _fetch_demo_rows(session, UserAccount, marker)
 
     dept_by_id = {d.id: d for d in departments}
     doc_by_id = {d.id: d for d in doctors}
@@ -174,6 +176,16 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
     for mp in mappings:
         if mp.department_id not in dept_by_id:
             fk_errors.append(f"Mapping {mp.mapping_code} -> missing department")
+    user_roles: set[str] = set()
+    for usr in users:
+        user_roles.add(usr.user_type)
+        if usr.doctor_id is not None and usr.doctor_id not in doc_by_id:
+            fk_errors.append(f"User {usr.user_code} -> missing doctor {usr.doctor_id}")
+        if usr.patient_id is not None and usr.patient_id not in pat_by_id:
+            fk_errors.append(f"User {usr.user_code} -> missing patient {usr.patient_id}")
+    missing_roles = {"stakeholder", "doctor", "customer"} - user_roles
+    if missing_roles:
+        fk_errors.append(f"Users missing role(s): {', '.join(sorted(missing_roles))}")
 
     checks.append(
         ValidationCheckResult(

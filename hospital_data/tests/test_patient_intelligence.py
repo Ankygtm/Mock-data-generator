@@ -46,11 +46,12 @@ def test_mock_generation_13_tables_prescriptions_and_linked_revenue(tmp_path: Pa
     report = summary["validation_report"]
 
     assert report.passed is True
-    assert len(MODEL_ORDER) == 13
+    assert len(MODEL_ORDER) == 14
     assert report.table_counts["opd_visits"] > 0
     assert report.table_counts["prescriptions"] > 0
     assert report.table_counts["lab_orders"] > 0
     assert report.table_counts["health_packages"] > 0
+    assert report.table_counts["users"] > 0
 
     engine = create_engine(f"sqlite:///{db_file}", future=True)
     table_names = set(inspect(engine).get_table_names())
@@ -65,6 +66,7 @@ def test_mock_generation_13_tables_prescriptions_and_linked_revenue(tmp_path: Pa
         "diagnoses",
         "appointments",
         "patients",
+        "users",
     ):
         assert expected in table_names
 

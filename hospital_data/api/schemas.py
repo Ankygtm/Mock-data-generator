@@ -889,3 +889,62 @@ class PatientIntelligenceResponse(BaseModel):
     prescription_summary: PrescriptionIntelligenceOut
     recommended_tests_summary: RecommendedTestsIntelligenceOut
     location_wise_patients: LocationWiseIntelligenceOut
+
+
+# ---------------------------------------------------------------------------
+# Portal & Website User Accounts, Auth & OPD Visits List
+# ---------------------------------------------------------------------------
+
+UserType = Literal["stakeholder", "doctor", "customer"]
+
+
+class UserOut(BaseModel):
+    id: int
+    user_code: str
+    name: str
+    username: str
+    email: str
+    user_type: UserType
+    doctor_id: Optional[int] = None
+    doctor_code: Optional[str] = None
+    doctor_name: Optional[str] = None
+    department_id: Optional[int] = None
+    department_name: Optional[str] = None
+    patient_id: Optional[int] = None
+    patient_code: Optional[str] = None
+    is_active: bool = True
+
+
+class AuthLoginRequest(BaseModel):
+    identifier: str = Field(..., min_length=2, max_length=160)
+    password: str = Field(..., min_length=1, max_length=128)
+    expected_user_type: Optional[UserType] = None
+
+
+class AuthRegisterRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    username: str = Field(..., min_length=2, max_length=80)
+    email: str = Field(..., min_length=5, max_length=160)
+    password: str = Field(..., min_length=6, max_length=128)
+    user_type: UserType = "customer"
+    phone_number: Optional[str] = Field(default=None, max_length=32)
+    date_of_birth: Optional[date] = None
+    gender: Optional[Literal["male", "female", "other"]] = None
+    address: Optional[str] = Field(default=None, max_length=255)
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class UserListResponse(BaseModel):
+    total: int
+    items: list[UserOut] = Field(default_factory=list)
+
+
+class OpdVisitListResponse(BaseModel):
+    total: int
+    items: list[OpdVisitDetailOut] = Field(default_factory=list)
+

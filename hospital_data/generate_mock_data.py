@@ -20,6 +20,7 @@ if __package__ in (None, ""):
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from hospital_data.api.auth import hash_password
 from hospital_data.cleanup import cleanup_demo_data, count_demo_records
 from hospital_data.config import GeneratorConfig
 from hospital_data.database import get_hospital_engine, init_schema, session_scope, test_connection
@@ -37,6 +38,7 @@ from hospital_data.models import (
     PatientMedicalHistory,
     Prescription,
     SymptomDepartmentMapping,
+    UserAccount,
 )
 from hospital_data.seed_data import (
     BLOOD_GROUPS_WEIGHTED,
@@ -1504,10 +1506,17 @@ def run_generation(
                 hypertension_by_patient,
                 config,
             )
+            users_count = generate_users(
+                session,
+                doctors,
+                patients,
+                appointments,
+                config,
+            )
             logger.info(
                 "Inserted departments=%d, doctors=%d, health_packages=%d, patients=%d, "
                 "schedules=%d, slots=%d, appointments=%d, visits=%d (completed=%d, pending=%d), "
-                "diagnoses=%d, prescriptions=%d, lab_orders=%d",
+                "diagnoses=%d, prescriptions=%d, lab_orders=%d, users=%d",
                 len(departments),
                 len(doctors),
                 len(packages),
@@ -1521,6 +1530,7 @@ def run_generation(
                 clinical_counts["diagnoses"],
                 clinical_counts["prescriptions"],
                 clinical_counts["lab_orders"],
+                users_count,
             )
 
         report = validate_demo_data(session, config)
@@ -1528,6 +1538,134 @@ def run_generation(
     return {
         "validation_report": report,
     }
+
+
+def generate_users(
+    session: Session,
+    doctors: list[Doctor],
+    patients: list[Patient],
+    appointments: list[Appointment],
+    config: GeneratorConfig,
+) -> int:
+    """Seed stakeholder, doctor, and customer portal accounts."""
+    marker = config.demo_source_marker
+    rows: list[UserAccount] = []
+    used_usernames: set[str] = set()
+    used_emails: set[str] = set()
+    user_idx = 0
+
+    def _next_user(
+        *,
+        name: str,
+        username: str,
+        email: str,
+        user_type: str,
+        doctor_id: Optional[int] = None,
+        patient_id: Optional[int] = None,
+    ) -> None:
+        nonlocal user_idx
+        user_idx += 1
+        uname = username.strip().lower()
+        while uname in used_usernames:
+            uname = f"{username.strip().lower()}_{user_idx}"
+        used_usernames.add(uname)
+
+        mail = email.strip().lower()
+        while mail in used_emails:
+            local, _, domain = mail.partition("@")
+            mail = f"{local}.{user_idx}@{domain or 'nepalmediciti.demo.np'}"
+        used_emails.add(mail)
+
+        rows.append(
+            UserAccount(
+                user_code=f"USR-{user_idx:04d}",
+                name=name,
+                username=uname,
+                email=mail,
+                password_hash=hash_password(
+                    "password123",
+                    salt=f"nmc-{user_idx:04d}",
+                    iterations=10_000,
+                ),
+                user_type=user_type,
+                doctor_id=doctor_id,
+                patient_id=patient_id,
+                is_active=True,
+                data_source=marker,
+            )
+        )
+
+    # 1. Stakeholder accounts
+    for name, uname, mail in (
+        ("Suresh Rajbhandari", "stakeholder", "stakeholder@nepalmediciti.demo.np"),
+        ("Dr. Anita Shrestha", "director", "director@nepalmediciti.demo.np"),
+        ("Prakash Adhikari", "operations", "operations@nepalmediciti.demo.np"),
+    ):
+        _next_user(name=name, username=uname, email=mail, user_type="stakeholder")
+
+    # 2. Doctor accounts (pick busiest doctor with completed & pending visits as primary demo doctor)
+    doc_completed_cnt: dict[int, int] = defaultdict(int)
+    doc_pending_cnt: dict[int, int] = defaultdict(int)
+    pat_appt_cnt: dict[int, int] = defaultdict(int)
+    for ap in appointments:
+        if ap.booking_status == "completed":
+            doc_completed_cnt[ap.doctor_id] += 1
+        elif ap.booking_status in ("scheduled", "confirmed"):
+            doc_pending_cnt[ap.doctor_id] += 1
+        if ap.booking_status != "cancelled":
+            pat_appt_cnt[ap.patient_id] += 1
+
+    active_doctors = [d for d in doctors if d.is_active]
+    primary_doc: Optional[Doctor] = None
+    if active_doctors:
+        primary_doc = max(
+            active_doctors,
+            key=lambda d: (
+                min(doc_completed_cnt[d.id], 1) + min(doc_pending_cnt[d.id], 1),
+                doc_completed_cnt[d.id] + doc_pending_cnt[d.id],
+                -d.id,
+            ),
+        )
+    for doc in active_doctors:
+        code_slug = doc.doctor_code.lower().replace("-", "")
+        if primary_doc is not None and doc.id == primary_doc.id:
+            uname = "doctor"
+            mail = "doctor@nepalmediciti.demo.np"
+        else:
+            uname = f"dr.{code_slug}"
+            mail = f"dr.{code_slug}@nepalmediciti.demo.np"
+        _next_user(
+            name=doc.full_name,
+            username=uname,
+            email=mail,
+            user_type="doctor",
+            doctor_id=doc.id,
+        )
+
+    # 3. Customer (patient) accounts
+    primary_pat: Optional[Patient] = None
+    if patients:
+        primary_pat = max(patients, key=lambda p: (pat_appt_cnt[p.id], -p.id))
+    for pat in patients:
+        code_slug = pat.patient_code.lower().replace("-", "")
+        if primary_pat is not None and pat.id == primary_pat.id:
+            uname = "patient"
+            mail = "patient@nepalmediciti.demo.np"
+        else:
+            uname = f"pat.{code_slug}"
+            raw_mail = (pat.email or "").strip().lower()
+            mail = raw_mail if raw_mail and "@" in raw_mail else f"pat.{code_slug}@patient.demo.np"
+        _next_user(
+            name=pat.full_name,
+            username=uname,
+            email=mail,
+            user_type="customer",
+            patient_id=pat.id,
+        )
+
+    session.add_all(rows)
+    session.flush()
+    return len(rows)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
