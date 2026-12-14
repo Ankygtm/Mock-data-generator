@@ -1702,3 +1702,564 @@ def test_triage_returns_department_lists_for_user_selection(
         assert be["available_departments"] == []
 
     engine.dispose()
+
+
+def test_patient_registration_requires_valid_basic_information(api_client: TestClient) -> None:
+    # 1. Unregistered patient lookup returns required basic fields & actionable guidance
+    missing = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-77777", "date_of_birth": "1995-08-12"},
+    )
+    assert missing.status_code == 200
+    m_body = missing.json()
+    assert m_body["exists"] is False
+    assert m_body["next_action"] == "register_new_patient"
+    assert m_body["required_registration_fields"] == [
+        "full_name",
+        "date_of_birth",
+        "gender",
+        "phone_number",
+        "address",
+    ]
+    assert len(m_body["optional_registration_fields"]) > 0
+    assert "full_name" in (m_body["message"] or "")
+
+    valid_payload = {
+        "full_name": "Sita Basnet",
+        "date_of_birth": "1995-08-12",
+        "gender": "Female",
+        "phone_number": "+977-98000-77777",
+        "address": "Ward 3, Pulchowk, Lalitpur",
+    }
+
+    # 2. Omitting each required basic field must fail with 422
+    for field in ("full_name", "date_of_birth", "gender", "phone_number", "address"):
+        incomplete = {k: v for k, v in valid_payload.items() if k != field}
+        res = api_client.post("/api/v1/patients", json=incomplete)
+        assert res.status_code == 422, f"Expected 422 when omitting {field}"
+
+    # 3. Blank / placeholder / fabricated basic info must fail with 422
+    invalid_cases = [
+        {"full_name": "   "},
+        {"full_name": "Unknown"},
+        {"full_name": "Guest"},
+        {"full_name": "Patient"},
+        {"full_name": "string"},
+        {"full_name": "12345"},
+        {"address": "   "},
+        {"address": "N/A"},
+        {"address": "Unknown"},
+        {"address": "address"},
+        {"phone_number": "      "},
+        {"phone_number": "0000000000"},
+        {"phone_number": "unknown"},
+        {"phone_number": "12345"},
+        {"date_of_birth": (date.today() + timedelta(days=1)).isoformat()},
+        {"gender": "Unknown"},
+        {"email": "not-an-email"},
+    ]
+    for overrides in invalid_cases:
+        bad_payload = {**valid_payload, **overrides}
+        res = api_client.post("/api/v1/patients", json=bad_payload)
+        assert res.status_code == 422, f"Expected 422 for overrides={overrides}"
+
+    # 4. Valid basic info (testing lowercase gender, dob alias, placeholder email -> None) succeeds
+    ok_res = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "  Sita   Basnet  ",
+            "dob": "1995-08-12",
+            "gender": "female",
+            "phone_number": "9800077777",
+            "address": "  Ward 3, Pulchowk, Lalitpur  ",
+            "email": "N/A",
+        },
+    )
+    assert ok_res.status_code == 201
+    ok_body = ok_res.json()
+    assert ok_body["exists"] is True
+    assert ok_body["required_registration_fields"] == []
+    assert ok_body["patient"]["full_name"] == "Sita Basnet"
+    assert ok_body["patient"]["gender"] == "Female"
+    assert ok_body["patient"]["phone_number"] == "+977-98000-77777"
+    assert ok_body["patient"]["address"] == "Ward 3, Pulchowk, Lalitpur"
+    assert ok_body["patient"]["email"] is None
+    assert ok_body["medical_histories"] == []
+    assert "Sita Basnet" in (ok_body["message"] or "")
+    assert "medical_history_notes" in m_body["optional_registration_fields"]
+
+    # 5. OpenAPI schema & registration treat medical_history_notes, current_medications, known_allergies as optional
+    openapi = api_client.get("/openapi.json").json()
+    pcr_required = set(openapi["components"]["schemas"]["PatientCreateRequest"].get("required", []))
+    mhi_required = set(openapi["components"]["schemas"]["MedicalHistoryIn"].get("required", []))
+    for opt_field in ("medical_history_notes", "current_medications", "known_allergies"):
+        assert opt_field not in pcr_required
+    for opt_field in ("notes", "current_medications", "known_allergies"):
+        assert opt_field not in mhi_required
+
+    blank_opt_res = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Hari Thapa",
+            "date_of_birth": "1990-02-10",
+            "gender": "Male",
+            "phone_number": "+977-98000-77778",
+            "address": "Ward 5, Patan, Lalitpur",
+            "medical_history_notes": "   ",
+            "current_medications": None,
+            "known_allergies": "",
+        },
+    )
+    assert blank_opt_res.status_code == 201
+    assert blank_opt_res.json()["medical_histories"] == []
+
+    hist_null_res = api_client.post(
+        "/api/v1/patients",
+        json={
+            "full_name": "Gita Lama",
+            "date_of_birth": "1992-04-05",
+            "gender": "Female",
+            "phone_number": "+977-98000-77779",
+            "address": "Ward 2, Sanepa, Lalitpur",
+            "medical_histories": [
+                {
+                    "condition_name": "Asthma",
+                    "current_medications": None,
+                    "known_allergies": None,
+                    "notes": None,
+                }
+            ],
+        },
+    )
+    assert hist_null_res.status_code == 201
+    hist_item = hist_null_res.json()["medical_histories"][0]
+    assert hist_item["current_medications"] == "None reported"
+    assert hist_item["known_allergies"] == "None known"
+    assert "[SYNTHETIC DEMO RECORD]" in hist_item["notes"]
+
+
+def test_department_slots_deduplicate_timings_and_pick_least_occupied_doctor(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    marker = "TEST_DEDUP_SLOTS"
+    day_1 = date.today() + timedelta(days=2)
+    day_2 = date.today() + timedelta(days=3)
+
+    with SessionLocal() as db:
+        dept = Department(
+            department_code="NMC-DEPT-401",
+            name="Cardiology",
+            description="Heart care.",
+            is_active=True,
+            data_source=marker,
+        )
+        db.add(dept)
+        db.flush()
+
+        doc_busy = Doctor(
+            doctor_code="NMC-DOC-401",
+            full_name="Dr. Busy",
+            department_id=dept.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD",
+            years_of_experience=14,
+            consultation_fee_npr=Decimal("1200.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_mod = Doctor(
+            doctor_code="NMC-DOC-402",
+            full_name="Dr. Moderate",
+            department_id=dept.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD",
+            years_of_experience=10,
+            consultation_fee_npr=Decimal("1100.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_free = Doctor(
+            doctor_code="NMC-DOC-403",
+            full_name="Dr. Free",
+            department_id=dept.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD",
+            years_of_experience=8,
+            consultation_fee_npr=Decimal("1000.00"),
+            currency="NPR",
+            is_active=True,
+            data_source=marker,
+        )
+        doc_inactive = Doctor(
+            doctor_code="NMC-DOC-404",
+            full_name="Dr. Inactive",
+            department_id=dept.id,
+            specialization="Cardiology",
+            qualification="MBBS, MD",
+            years_of_experience=15,
+            consultation_fee_npr=Decimal("1300.00"),
+            currency="NPR",
+            is_active=False,
+            data_source=marker,
+        )
+        db.add_all([doc_busy, doc_mod, doc_free, doc_inactive])
+        db.flush()
+
+        patient = Patient(
+            patient_code="PAT-4001",
+            full_name="Kiran Rai",
+            date_of_birth=date(1990, 6, 15),
+            gender="Male",
+            phone_number="+977-98000-44444",
+            address="Kathmandu",
+            blood_group="A+",
+            registration_date=date.today() - timedelta(days=5),
+            registration_type="returning",
+            data_source=marker,
+        )
+        db.add(patient)
+        db.flush()
+
+        scheds: dict[tuple[int, date], DoctorSchedule] = {}
+        seq_sc = 0
+        for d_day in (day_1, day_2):
+            for doc in (doc_busy, doc_mod, doc_free, doc_inactive):
+                seq_sc += 1
+                sc = DoctorSchedule(
+                    schedule_code=f"SCH-D{seq_sc:03d}",
+                    doctor_id=doc.id,
+                    department_id=dept.id,
+                    day_of_week=d_day.weekday(),
+                    day_name=d_day.strftime("%A"),
+                    session_type="morning",
+                    opd_start_time=time(9, 0),
+                    opd_end_time=time(13, 0),
+                    slot_duration_minutes=30,
+                    is_working_day=True,
+                    is_reduced_hours=False,
+                    effective_from=day_1 - timedelta(days=1),
+                    effective_to=day_2 + timedelta(days=1),
+                    data_source=marker,
+                )
+                db.add(sc)
+                db.flush()
+                scheds[(doc.id, d_day)] = sc
+
+        slot_seq = 0
+
+        def _add_slot(doc: Doctor, d_day: date, start_h: int, start_m: int, st: str) -> AppointmentSlot:
+            nonlocal slot_seq
+            slot_seq += 1
+            start_t = time(start_h, start_m)
+            end_dt = datetime.combine(d_day, start_t) + timedelta(minutes=30)
+            sl = AppointmentSlot(
+                slot_code=f"SLT-D{slot_seq:04d}",
+                schedule_id=scheds[(doc.id, d_day)].id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=d_day,
+                start_time=start_t,
+                end_time=end_dt.time(),
+                session_type="morning",
+                slot_duration_minutes=30,
+                status=st,
+                data_source=marker,
+            )
+            db.add(sl)
+            db.flush()
+            return sl
+
+        # Day 1 occupancy: Dr. Busy (2 booked), Dr. Moderate (1 active appt), Dr. Free (0 active, 1 cancelled)
+        _add_slot(doc_busy, day_1, 11, 0, "booked")
+        _add_slot(doc_busy, day_1, 11, 30, "booked")
+        _add_slot(doc_busy, day_1, 9, 0, "available")
+        _add_slot(doc_busy, day_1, 9, 30, "available")
+
+        sl_mod_appt = _add_slot(doc_mod, day_1, 11, 0, "available")
+        _add_slot(doc_mod, day_1, 9, 0, "available")
+        _add_slot(doc_mod, day_1, 10, 0, "available")
+
+        sl_free_cancelled = _add_slot(doc_free, day_1, 12, 0, "available")
+        _add_slot(doc_free, day_1, 9, 0, "available")
+        _add_slot(doc_free, day_1, 9, 30, "available")
+
+        _add_slot(doc_inactive, day_1, 9, 0, "available")
+
+        db.add_all(
+            [
+                Appointment(
+                    appointment_code="APT-D401",
+                    patient_id=patient.id,
+                    doctor_id=doc_mod.id,
+                    department_id=dept.id,
+                    slot_id=sl_mod_appt.id,
+                    appointment_date=day_1,
+                    appointment_time=sl_mod_appt.start_time,
+                    reason_for_visit="Active check",
+                    booking_status="confirmed",
+                    booking_channel="website",
+                    booking_timestamp=datetime.now(),
+                    confirmation_status="confirmed",
+                    data_source=marker,
+                ),
+                Appointment(
+                    appointment_code="APT-D402",
+                    patient_id=patient.id,
+                    doctor_id=doc_free.id,
+                    department_id=dept.id,
+                    slot_id=sl_free_cancelled.id,
+                    appointment_date=day_1,
+                    appointment_time=sl_free_cancelled.start_time,
+                    reason_for_visit="Cancelled check",
+                    booking_status="cancelled",
+                    booking_channel="website",
+                    booking_timestamp=datetime.now(),
+                    confirmation_status="cancelled",
+                    data_source=marker,
+                ),
+            ]
+        )
+
+        # Day 2 occupancy reversed: Dr. Busy (0 booked) vs Dr. Free (2 booked)
+        _add_slot(doc_busy, day_2, 9, 0, "available")
+        _add_slot(doc_free, day_2, 9, 0, "available")
+        _add_slot(doc_free, day_2, 11, 0, "booked")
+        _add_slot(doc_free, day_2, 11, 30, "booked")
+
+        db.commit()
+        dept_id = dept.id
+
+    app = create_app(engine=engine, confirmations_dir=tmp_path / "confirmations")
+    with TestClient(app) as client:
+        # 1. Day 1 deduplicates overlapping time ranges and picks least-occupied active doctor
+        res_d1 = client.get(f"/api/v1/departments/{dept_id}/slots", params={"slot_date": day_1.isoformat()})
+        assert res_d1.status_code == 200
+        d1_slots = res_d1.json()["slots"]
+        d1_timings = [(s["slot_date"], s["start_time"], s["end_time"]) for s in d1_slots]
+        assert len(d1_timings) == len(set(d1_timings))
+        by_start = {s["start_time"]: s["doctor_name"] for s in d1_slots}
+        assert by_start["09:00:00"] == "Dr. Free"
+        assert by_start["09:30:00"] == "Dr. Free"
+        assert by_start["10:00:00"] == "Dr. Moderate"
+        assert "Dr. Inactive" not in by_start.values()
+        # 11:00:00 belongs to sl_mod_appt which is linked to an active appointment, so excluded from available
+        assert "11:00:00" not in by_start
+
+        # 2. Day 2 evaluates occupancy for Day 2 specifically -> Dr. Busy (0 booked) wins 09:00
+        res_d2 = client.get(f"/api/v1/departments/{dept_id}/slots", params={"slot_date": day_2.isoformat()})
+        assert res_d2.status_code == 200
+        d2_slots = res_d2.json()["slots"]
+        assert len(d2_slots) == 1
+        assert d2_slots[0]["start_time"] == "09:00:00"
+        assert d2_slots[0]["doctor_name"] == "Dr. Busy"
+
+        # 3. Pagination slices deduplicated unique timings cleanly
+        res_page = client.get(
+            f"/api/v1/departments/{dept_id}/slots",
+            params={"slot_date": day_1.isoformat(), "offset": 1, "limit": 2},
+        )
+        assert res_page.status_code == 200
+        page_slots = res_page.json()["slots"]
+        assert len(page_slots) == 2
+        assert [s["start_time"] for s in page_slots] == ["09:30:00", "10:00:00"]
+
+        # 4. deduplicate_timings=false returns overlapping available slots across doctors
+        res_raw = client.get(
+            f"/api/v1/departments/{dept_id}/slots",
+            params={"slot_date": day_1.isoformat(), "deduplicate_timings": False},
+        )
+        assert res_raw.status_code == 200
+        raw_0900 = [s for s in res_raw.json()["slots"] if s["start_time"] == "09:00:00"]
+        assert len(raw_0900) >= 3
+
+        # 5. status_filter=all returns all statuses without deduplication
+        res_all = client.get(
+            f"/api/v1/departments/{dept_id}/slots",
+            params={"slot_date": day_1.isoformat(), "status_filter": "all"},
+        )
+        assert res_all.status_code == 200
+        assert any(s["status"] == "booked" for s in res_all.json()["slots"])
+
+    engine.dispose()
+
+
+def test_get_appointment_details_by_code_or_patient_code(api_client: TestClient) -> None:
+    # 1. Missing parameters or blank parameters return 422 with clear requirement message
+    missing_both = api_client.get("/api/v1/appointments")
+    assert missing_both.status_code == 422
+    assert "at least one of 'appointment_code' or 'patient_code' is required" in missing_both.text.lower()
+
+    blank_code = api_client.get("/api/v1/appointments", params={"appointment_code": "   "})
+    assert blank_code.status_code == 422
+    assert "at least one of 'appointment_code' or 'patient_code' is required" in blank_code.text.lower()
+
+    blank_pcode = api_client.get("/api/v1/appointments", params={"patient_code": "   "})
+    assert blank_pcode.status_code == 422
+    assert "at least one of 'appointment_code' or 'patient_code' is required" in blank_pcode.text.lower()
+
+    # Look up existing patient Aarav (who already has past completed APT-00001)
+    lookup = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"phone_number": "+977-98000-00001", "date_of_birth": "1988-05-10"},
+    )
+    assert lookup.status_code == 200
+    patient_id = lookup.json()["patient"]["id"]
+    patient_code = lookup.json()["patient"]["patient_code"]
+
+    # 2. Before booking any upcoming appointments, patient_code lookup excludes past APT-00001
+    empty_upcoming = api_client.get("/api/v1/appointments", params={"patient_code": patient_code})
+    assert empty_upcoming.status_code == 200
+    eu_body = empty_upcoming.json()
+    assert eu_body["lookup_by"] == "patient_code"
+    assert eu_body["total"] == 0
+    assert eu_body["appointments"] == []
+    assert eu_body["appointment"] is None
+    assert eu_body["ticket_download_url"] is None
+
+    # Book two upcoming appointments (Neurology at 10:00 and Cardiology at 09:00) and cancel a third
+    card_slots = api_client.get("/api/v1/doctors/1/slots").json()["slots"]
+    neuro_slots = api_client.get("/api/v1/doctors/2/slots").json()["slots"]
+
+    b_neuro = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 2,
+            "slot_id": neuro_slots[0]["id"],
+            "reason_for_visit": "Migraine consultation",
+            "confirmed": True,
+        },
+    )
+    assert b_neuro.status_code == 201
+    code_neuro = b_neuro.json()["appointment_code"]
+
+    b_card = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": card_slots[0]["id"],
+            "reason_for_visit": "Chest checkup",
+            "confirmed": True,
+        },
+    )
+    assert b_card.status_code == 201
+    code_card = b_card.json()["appointment_code"]
+
+    b_cancelled = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": patient_id,
+            "doctor_id": 1,
+            "slot_id": card_slots[1]["id"],
+            "reason_for_visit": "To be cancelled",
+            "confirmed": True,
+        },
+    )
+    assert b_cancelled.status_code == 201
+    code_cancelled = b_cancelled.json()["appointment_code"]
+    assert (
+        api_client.post(
+            f"/api/v1/appointments/{code_cancelled}/cancel",
+            json={"reason": "No longer needed"},
+        ).status_code
+        == 200
+    )
+
+    # 3. Lookup by patient_code (case-insensitive) returns only active upcoming appointments chronologically
+    res_pat = api_client.get(
+        "/api/v1/appointments", params={"patient_code": patient_code.lower()}
+    )
+    assert res_pat.status_code == 200
+    pat_body = res_pat.json()
+    assert pat_body["lookup_by"] == "patient_code"
+    assert pat_body["total"] == 2
+    assert pat_body["appointment"] is None
+    assert pat_body["ticket_download_url"] is None
+    returned_codes = [a["appointment_code"] for a in pat_body["appointments"]]
+    assert returned_codes == [code_card, code_neuro]
+    assert "APT-00001" not in returned_codes
+    assert code_cancelled not in returned_codes
+
+    for appt_item in pat_body["appointments"]:
+        t_url = appt_item["ticket_download_url"]
+        assert t_url.endswith(f"/api/v1/appointments/{appt_item['appointment_code']}/confirmation.pdf")
+        pdf_dl = api_client.get(t_url)
+        assert pdf_dl.status_code == 200
+        assert pdf_dl.headers["content-type"] == "application/pdf"
+        assert pdf_dl.content.startswith(b"%PDF-")
+
+    # Blank appointment_code with valid patient_code falls back cleanly to patient_code lookup
+    res_blank_with_pcode = api_client.get(
+        "/api/v1/appointments",
+        params={"appointment_code": "   ", "patient_code": patient_code},
+    )
+    assert res_blank_with_pcode.status_code == 200
+    assert res_blank_with_pcode.json()["lookup_by"] == "patient_code"
+    assert res_blank_with_pcode.json()["total"] == 2
+
+    # 4. Lookup by appointment_code (case-insensitive) returns full details + ticket_download_url
+    res_code = api_client.get(
+        "/api/v1/appointments", params={"appointment_code": code_neuro.lower()}
+    )
+    assert res_code.status_code == 200
+    code_body = res_code.json()
+    assert code_body["lookup_by"] == "appointment_code"
+    assert code_body["total"] == 1
+    assert code_body["appointment"]["appointment_code"] == code_neuro
+    assert code_body["appointment"]["doctor"]["full_name"] == "Dr. Sita Adhikari"
+    assert code_body["ticket_download_url"] == code_body["appointment"]["ticket_download_url"]
+    assert len(code_body["appointments"]) == 1
+    dl_single = api_client.get(code_body["ticket_download_url"])
+    assert dl_single.status_code == 200
+    assert dl_single.content.startswith(b"%PDF-")
+
+    # Past appointment can still be fetched explicitly by appointment_code and generates PDF on demand
+    res_past = api_client.get("/api/v1/appointments", params={"appointment_code": "APT-00001"})
+    assert res_past.status_code == 200
+    past_body = res_past.json()
+    assert past_body["appointment"]["booking_status"] == "completed"
+    dl_past = api_client.get(past_body["ticket_download_url"])
+    assert dl_past.status_code == 200
+    assert dl_past.content.startswith(b"%PDF-")
+
+    # 5. Path endpoint also includes ticket_download_url
+    res_path = api_client.get(f"/api/v1/appointments/{code_card}")
+    assert res_path.status_code == 200
+    assert res_path.json()["ticket_download_url"].endswith(
+        f"/api/v1/appointments/{code_card}/confirmation.pdf"
+    )
+
+    # 6. 404 cases: unknown appointment_code, unknown patient_code, mismatched patient_code + code
+    assert (
+        api_client.get("/api/v1/appointments", params={"appointment_code": "APT-99999"}).status_code
+        == 404
+    )
+    assert (
+        api_client.get("/api/v1/appointments", params={"patient_code": "PAT-9999"}).status_code
+        == 404
+    )
+    assert (
+        api_client.get(
+            "/api/v1/appointments",
+            params={"appointment_code": code_card, "patient_code": "PAT-9999"},
+        ).status_code
+        == 404
+    )

@@ -1251,3 +1251,60 @@ def get_clinical_catalog_for_department(dept_name: str) -> dict[str, Any]:
     if any(k in lower for k in ("pulmon", "sleep", "respirat")):
         return EXTRA_DEPARTMENT_TEMPLATES["Pulmonology"]
     return by_name["General Medicine"]
+
+
+_MUNICIPALITY_ALIASES: dict[str, str] = {
+    "kathmandu": "Kathmandu Metropolitan",
+    "kathmandu metropolitan": "Kathmandu Metropolitan",
+    "kathmandu metropolitan city": "Kathmandu Metropolitan",
+    "lalitpur": "Lalitpur Metropolitan",
+    "lalitpur metropolitan": "Lalitpur Metropolitan",
+    "lalitpur metropolitan city": "Lalitpur Metropolitan",
+    "patan": "Lalitpur Metropolitan",
+    "bhaktapur": "Bhaktapur Municipality",
+    "bhaktapur municipality": "Bhaktapur Municipality",
+    "suryabinayak": "Suryabinayak Municipality",
+    "suryabinayak municipality": "Suryabinayak Municipality",
+    "madhyapur thimi": "Madhyapur Thimi",
+    "thimi": "Madhyapur Thimi",
+    "kirtipur": "Kirtipur Municipality",
+    "kirtipur municipality": "Kirtipur Municipality",
+    "budhanilkantha": "Budhanilkantha Municipality",
+    "budhanilkantha municipality": "Budhanilkantha Municipality",
+    "tokha": "Tokha Municipality",
+    "tokha municipality": "Tokha Municipality",
+    "mahalaxmi": "Lalitpur Metropolitan",
+}
+
+
+def parse_nepal_location(address: str) -> tuple[str, str]:
+    """Extract normalized (municipality, location_area) from a Nepal residential address."""
+    cleaned = " ".join((address or "").strip().split())
+    if not cleaned:
+        return "Other / Unspecified", "Unspecified"
+
+    parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    # Strip trailing generic valley/country tokens
+    while len(parts) > 1 and parts[-1].lower() in ("kathmandu valley", "nepal", "bagmati"):
+        parts.pop()
+
+    # Strip leading "Ward N" / "Ward No. N" token
+    non_ward = [
+        p for p in parts
+        if not (p.lower().startswith("ward ") or p.lower().startswith("ward-"))
+    ]
+    if not non_ward:
+        non_ward = parts
+
+    if len(non_ward) >= 2:
+        raw_area = non_ward[-2]
+        raw_muni = non_ward[-1]
+        muni = _MUNICIPALITY_ALIASES.get(raw_muni.lower(), raw_muni[:100])
+        return muni, raw_area[:100]
+
+    only = non_ward[0]
+    low_only = only.lower()
+    for alias, normalized in _MUNICIPALITY_ALIASES.items():
+        if alias in low_only:
+            return normalized, only[:100]
+    return "Other / Unspecified", only[:100]

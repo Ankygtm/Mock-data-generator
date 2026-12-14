@@ -37,7 +37,6 @@ from hospital_data.models import (
     PatientMedicalHistory,
     Prescription,
     SymptomDepartmentMapping,
-    VisitVital,
 )
 from hospital_data.seed_data import (
     BLOOD_GROUPS_WEIGHTED,
@@ -52,6 +51,7 @@ from hospital_data.seed_data import (
     NEPALI_SURNAMES,
     SYMPTOM_DEPARTMENT_MAPPINGS,
     get_clinical_catalog_for_department,
+    parse_nepal_location,
 )
 from hospital_data.validator import print_validation_report, validate_demo_data
 
@@ -643,6 +643,8 @@ def generate_patients(
             phone_number=f"+977-98000-{seq:05d}",
             email=f"patient.{seq:04d}@demo.hospital.example",
             address=address,
+            municipality=municipality,
+            location_area=locality,
             blood_group=_weighted_choice(rng, BLOOD_GROUPS_WEIGHTED),
             registration_date=reg_date,
             registration_type=reg_type,
@@ -1106,6 +1108,36 @@ def generate_appointments(
     return appointments
 
 
+def _infer_rx_route_and_timing(med_spec: dict[str, Any]) -> tuple[str, str]:
+    """Derive medication route and timing string from seed medication metadata."""
+    name_low = med_spec["name"].lower()
+    instr_low = med_spec["instructions"].lower()
+    freq_low = med_spec["frequency"].lower()
+
+    if "inhaler" in name_low or "inhalation" in instr_low:
+        route = "Inhaled"
+    elif "drop" in name_low:
+        route = "Drops"
+    elif "cream" in name_low or "ointment" in name_low or "gel" in name_low or "apply" in instr_low:
+        route = "Topical"
+    elif "mouthwash" in name_low or "rinse" in instr_low:
+        route = "Oral Rinse"
+    elif "solution" in name_low or "syrup" in name_low:
+        route = "Oral Liquid"
+    else:
+        route = "Oral"
+
+    if "before breakfast" in instr_low or "before meals" in instr_low:
+        timing = "Before meals"
+    elif "after meals" in instr_low or "with breakfast" in instr_low or "after dinner" in instr_low or "after lunch" in instr_low:
+        timing = "After meals"
+    elif "bedtime" in instr_low or "nightly" in freq_low:
+        timing = "At bedtime"
+    else:
+        timing = "As directed"
+    return route, timing
+
+
 def generate_opd_visits_and_clinical_records(
     session: Session,
     rng: random.Random,
@@ -1117,39 +1149,36 @@ def generate_opd_visits_and_clinical_records(
     allergy_tags_by_patient: dict[int, set[str]],
     hypertension_by_patient: dict[int, bool],
     config: GeneratorConfig,
-) -> dict[str, int]:
-    """Generate OPD visits, vitals, diagnoses, prescriptions, and lab orders for completed appointments."""
+) -> dict[str, Any]:
+    """Generate completed and pending OPD visits, digital prescriptions, tests, and linked revenue."""
     dept_by_id = {d.id: d for d in departments}
     doc_by_id = {d.id: d for d in doctors}
     pat_by_id = {p.id: p for p in patients}
 
-    completed_appts = sorted(
-        [a for a in appointments if a.booking_status == "completed"],
+    active_appts = sorted(
+        [
+            a
+            for a in appointments
+            if a.booking_status in ("completed", "checked_in", "confirmed", "pending_confirmation")
+        ],
         key=lambda a: (a.appointment_date, a.appointment_time, a.id),
     )
 
     visit_count_by_patient: dict[int, int] = defaultdict(int)
-    counts = {
+    counts: dict[str, Any] = {
         "opd_visits": 0,
-        "visit_vitals": 0,
+        "opd_visits_completed": 0,
+        "opd_visits_pending": 0,
         "diagnoses": 0,
         "prescriptions": 0,
         "lab_orders": 0,
     }
 
-    for v_idx, appt in enumerate(completed_appts, start=1):
+    for v_idx, appt in enumerate(active_appts, start=1):
         dept = dept_by_id[appt.department_id]
         doctor = doc_by_id[appt.doctor_id]
         patient = pat_by_id[appt.patient_id]
         dept_spec = catalog_by_name[dept.name]
-
-        scheduled_dt = datetime.combine(appt.appointment_date, appt.appointment_time)
-        check_in_dt = appt.check_in_time or (scheduled_dt - timedelta(minutes=10))
-        waiting_mins = rng.randint(5, 45)
-        consult_start_dt = check_in_dt + timedelta(minutes=waiting_mins)
-        delay_mins = max(0, int((consult_start_dt - scheduled_dt).total_seconds() // 60))
-        duration_mins = rng.randint(12, 30)
-        consult_end_dt = consult_start_dt + timedelta(minutes=duration_mins)
 
         prior_visits = visit_count_by_patient[patient.id]
         visit_count_by_patient[patient.id] += 1
@@ -1163,6 +1192,78 @@ def generate_opd_visits_and_clinical_records(
                 weights=[0.40, 0.40, 0.20],
                 k=1,
             )[0]
+
+        if appt.booking_status != "completed":
+            pending_status = "checked_in" if appt.booking_status == "checked_in" else "pending"
+            pending_visit = OpdVisit(
+                visit_code=f"VIS-{v_idx:05d}",
+                appointment_id=appt.id,
+                patient_id=appt.patient_id,
+                doctor_id=appt.doctor_id,
+                department_id=appt.department_id,
+                visit_date=appt.appointment_date,
+                scheduled_time=appt.appointment_time,
+                check_in_time=appt.check_in_time if pending_status == "checked_in" else None,
+                consultation_start_time=None,
+                consultation_end_time=None,
+                waiting_time_minutes=None,
+                appointment_delay_minutes=None,
+                consultation_duration_minutes=None,
+                visit_type=visit_type,
+                consultation_fee_npr=doctor.consultation_fee_npr,
+                currency=config.currency,
+                visit_status=pending_status,
+                chief_complaint=appt.reason_for_visit,
+                recommended_tests_fee_npr=Decimal("0.00"),
+                total_visit_revenue_npr=doctor.consultation_fee_npr,
+                is_synthetic=True,
+                data_source=config.demo_source_marker,
+            )
+            session.add(pending_visit)
+            counts["opd_visits"] += 1
+            counts["opd_visits_pending"] += 1
+            continue
+
+        scheduled_dt = datetime.combine(appt.appointment_date, appt.appointment_time)
+        check_in_dt = appt.check_in_time or (scheduled_dt - timedelta(minutes=10))
+        waiting_mins = rng.randint(5, 45)
+        consult_start_dt = check_in_dt + timedelta(minutes=waiting_mins)
+        delay_mins = max(0, int((consult_start_dt - scheduled_dt).total_seconds() // 60))
+        duration_mins = rng.randint(12, 30)
+        consult_end_dt = consult_start_dt + timedelta(minutes=duration_mins)
+
+        # Synthetic vitals summary embedded directly in doctor's consultation form
+        age = (appt.appointment_date - patient.date_of_birth).days // 365
+        if hypertension_by_patient.get(patient.id):
+            systolic = rng.randint(132, 154)
+            diastolic = rng.randint(84, 96)
+        elif age < 14:
+            systolic = rng.randint(94, 114)
+            diastolic = rng.randint(60, 74)
+        else:
+            systolic = rng.randint(108, 128)
+            diastolic = rng.randint(68, 82)
+        if systolic <= diastolic:
+            systolic = diastolic + 30
+
+        heart_rate = rng.randint(82, 108) if age < 14 else rng.randint(64, 94)
+        temp_c = Decimal(f"{rng.uniform(36.4, 38.2):.1f}")
+        spo2 = rng.randint(96, 99)
+        vitals_str = (
+            f"BP {systolic}/{diastolic} mmHg, HR {heart_rate} bpm, "
+            f"Temp {temp_c}°C, SpO2 {spo2}% {config.synthetic_note_prefix}"
+        )
+
+        # Diagnoses (1 primary + optional secondary)
+        diag_pool = dept_spec["diagnoses"]
+        num_diags = 2 if (len(diag_pool) >= 2 and rng.random() < 0.25) else 1
+        chosen_diags = rng.sample(diag_pool, k=num_diags)
+        primary_dx_name = chosen_diags[0]["name"]
+        follow_up = (
+            appt.appointment_date + timedelta(days=rng.choice([14, 21, 30]))
+            if rng.random() < 0.65
+            else None
+        )
 
         visit = OpdVisit(
             visit_code=f"VIS-{v_idx:05d}",
@@ -1182,54 +1283,30 @@ def generate_opd_visits_and_clinical_records(
             consultation_fee_npr=doctor.consultation_fee_npr,
             currency=config.currency,
             visit_status="completed",
+            chief_complaint=appt.reason_for_visit,
+            clinical_notes=(
+                f"{config.synthetic_note_prefix} Evaluated in {dept.name} for "
+                f"{appt.reason_for_visit.lower()}. Clinical impression: {primary_dx_name}."
+            ),
+            examination_findings=(
+                f"{config.synthetic_note_prefix} Alert and oriented; focused {dept.name} examination completed."
+            ),
+            vitals_summary=vitals_str,
+            advice_and_precautions=(
+                f"{config.synthetic_note_prefix} Maintain adequate hydration, follow prescribed medication schedule, "
+                "and return earlier if symptoms worsen."
+            ),
+            follow_up_date=follow_up,
+            recommended_tests_fee_npr=Decimal("0.00"),
+            total_visit_revenue_npr=doctor.consultation_fee_npr,
             is_synthetic=True,
             data_source=config.demo_source_marker,
         )
         session.add(visit)
         session.flush()
         counts["opd_visits"] += 1
+        counts["opd_visits_completed"] += 1
 
-        # Vitals
-        age = (appt.appointment_date - patient.date_of_birth).days // 365
-        if hypertension_by_patient.get(patient.id):
-            systolic = rng.randint(132, 154)
-            diastolic = rng.randint(84, 96)
-        elif age < 14:
-            systolic = rng.randint(94, 114)
-            diastolic = rng.randint(60, 74)
-        else:
-            systolic = rng.randint(108, 128)
-            diastolic = rng.randint(68, 82)
-        if systolic <= diastolic:
-            systolic = diastolic + 30
-
-        heart_rate = rng.randint(82, 108) if age < 14 else rng.randint(64, 94)
-        temp_c = Decimal(f"{rng.uniform(36.4, 38.2):.1f}")
-        spo2 = rng.randint(96, 99)
-        resp_rate = rng.randint(18, 24) if age < 14 else rng.randint(14, 20)
-
-        vital = VisitVital(
-            vital_code=f"VIT-{v_idx:05d}",
-            visit_id=visit.id,
-            patient_id=patient.id,
-            recorded_at=check_in_dt + timedelta(minutes=rng.randint(2, max(2, waiting_mins))),
-            systolic_bp=systolic,
-            diastolic_bp=diastolic,
-            heart_rate=heart_rate,
-            body_temperature_c=temp_c,
-            spo2=spo2,
-            respiratory_rate=resp_rate,
-            notes=f"{config.synthetic_note_prefix} Synthetic vitals recorded at OPD triage.",
-            is_synthetic=True,
-            data_source=config.demo_source_marker,
-        )
-        session.add(vital)
-        counts["visit_vitals"] += 1
-
-        # Diagnoses (1 primary + optional secondary)
-        diag_pool = dept_spec["diagnoses"]
-        num_diags = 2 if (len(diag_pool) >= 2 and rng.random() < 0.25) else 1
-        chosen_diags = rng.sample(diag_pool, k=num_diags)
         for d_idx, diag_spec in enumerate(chosen_diags):
             counts["diagnoses"] += 1
             diagnosis = Diagnosis(
@@ -1259,6 +1336,7 @@ def generate_opd_visits_and_clinical_records(
             num_meds = rng.randint(1, min(2, len(safe_meds)))
             for med_spec in rng.sample(safe_meds, k=num_meds):
                 counts["prescriptions"] += 1
+                rx_route, rx_timing = _infer_rx_route_and_timing(med_spec)
                 rx = Prescription(
                     prescription_code=f"RX-{counts['prescriptions']:05d}",
                     visit_id=visit.id,
@@ -1267,6 +1345,8 @@ def generate_opd_visits_and_clinical_records(
                     medication_name=med_spec["name"],
                     dosage=med_spec["dosage"],
                     frequency=med_spec["frequency"],
+                    route=rx_route,
+                    timing=rx_timing,
                     duration_days=med_spec["duration_days"],
                     instructions=f"{med_spec['instructions']} {config.synthetic_note_prefix}",
                     prescribed_at=consult_end_dt - timedelta(minutes=2),
@@ -1275,8 +1355,9 @@ def generate_opd_visits_and_clinical_records(
                 )
                 session.add(rx)
 
-        # Lab orders (~45% of visits)
+        # Lab orders / recommended tests (~45% of visits) linked to OPD visit revenue
         lab_pool = dept_spec["lab_tests"]
+        tests_fee_total = Decimal("0.00")
         if lab_pool and rng.random() < 0.45:
             num_labs = rng.randint(1, min(2, len(lab_pool)))
             for lab_spec in rng.sample(lab_pool, k=num_labs):
@@ -1298,6 +1379,8 @@ def generate_opd_visits_and_clinical_records(
 
                 lab_seq = counts["lab_orders"]
                 year = appt.appointment_date.year
+                fee_dec = Decimal(f"{lab_spec['fee_npr']}.00")
+                tests_fee_total += fee_dec
                 lab = LabOrder(
                     lab_order_code=f"LAB-{lab_seq:05d}",
                     visit_id=visit.id,
@@ -1307,7 +1390,7 @@ def generate_opd_visits_and_clinical_records(
                     test_category=lab_spec["category"],
                     priority=rng.choices(["routine", "urgent"], weights=[0.88, 0.12], k=1)[0],
                     order_status=order_status,
-                    test_fee_npr=Decimal(f"{lab_spec['fee_npr']}.00"),
+                    test_fee_npr=fee_dec,
                     currency=config.currency,
                     ordered_at=consult_end_dt - timedelta(minutes=3),
                     sample_id=f"SID-{year}-{lab_seq:05d}",
@@ -1318,6 +1401,14 @@ def generate_opd_visits_and_clinical_records(
                     data_source=config.demo_source_marker,
                 )
                 session.add(lab)
+
+        visit.recommended_tests_fee_npr = tests_fee_total
+        visit.total_visit_revenue_npr = visit.consultation_fee_npr + tests_fee_total
+
+    # Ensure patients with >= 2 non-cancelled appointments are classified as returning
+    for pat in patients:
+        if visit_count_by_patient[pat.id] >= 2 and pat.registration_type != "returning":
+            pat.registration_type = "returning"
 
     session.flush()
     return counts
@@ -1415,8 +1506,8 @@ def run_generation(
             )
             logger.info(
                 "Inserted departments=%d, doctors=%d, health_packages=%d, patients=%d, "
-                "schedules=%d, slots=%d, appointments=%d, visits=%d, vitals=%d, diagnoses=%d, "
-                "prescriptions=%d, lab_orders=%d",
+                "schedules=%d, slots=%d, appointments=%d, visits=%d (completed=%d, pending=%d), "
+                "diagnoses=%d, prescriptions=%d, lab_orders=%d",
                 len(departments),
                 len(doctors),
                 len(packages),
@@ -1425,7 +1516,8 @@ def run_generation(
                 len(slots),
                 len(appointments),
                 clinical_counts["opd_visits"],
-                clinical_counts["visit_vitals"],
+                clinical_counts["opd_visits_completed"],
+                clinical_counts["opd_visits_pending"],
                 clinical_counts["diagnoses"],
                 clinical_counts["prescriptions"],
                 clinical_counts["lab_orders"],

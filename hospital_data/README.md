@@ -307,12 +307,13 @@ Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
 | --- | --- | --- |
 | Health | `GET /api/v1/health` | Database connectivity & active connection check |
 | 1–2 | `POST /api/v1/triage/recommend` | Symptom triage, department preference, or doctor lookup returning `recommended_department`, ranked `recommended_departments`, `available_departments` (all bookable departments so the user can choose), and `recommended_doctors` (non-diagnostic) |
-| 3 | `GET /api/v1/departments`, `GET /api/v1/departments/{id}/slots` | Department list & department-wise slot availability |
+| 3 | `GET /api/v1/departments`, `GET /api/v1/departments/{id}/slots` | Department list & department-wise slot availability (available slots deduplicated per unique time range and assigned to the least-occupied active doctor on each date) |
 | 3 | `GET /api/v1/doctors`, `GET /api/v1/doctors/{id}`, `GET /api/v1/doctors/{id}/slots` | Doctor profiles, schedules, & doctor-wise slot availability |
-| 4 | `POST /api/v1/patients/lookup`, `GET /api/v1/patients/{id}` | Existing patient lookup (requires `phone_number` + `date_of_birth`/`dob`) with medical histories, allergies & medications |
-| 4 | `POST /api/v1/patients` | New patient registration (optional email) + baseline medical history |
+| 4 | `POST /api/v1/patients/lookup`, `GET /api/v1/patients/{id}` | Existing patient lookup (requires `phone_number` + `date_of_birth`/`dob`) with medical histories, allergies & medications; returns `required_registration_fields` when `exists=false` |
+| 4 | `POST /api/v1/patients` | New patient registration enforcing required non-placeholder basic info (`full_name`, `date_of_birth`, `gender`, `phone_number`, `address`), optional `email`, and baseline medical history |
 | 5 | `POST /api/v1/appointments/preview` | Final booking review summary before confirmation (auto-selects least-used doctor on target date when doctor/department/slot omitted) |
 | 6 | `POST /api/v1/appointments` | Atomic slot reservation, appointment creation & confirmation PDF generation (supports auto-assigning least-used doctor when omitted) |
+| Lookup | `GET /api/v1/appointments`, `GET /api/v1/appointments/{code}` | Retrieve appointment details by `appointment_code` (with `ticket_download_url`) or list all upcoming active appointments by `patient_code` (at least one of `appointment_code` or `patient_code` is required) |
 | 6 | `GET /api/v1/appointments/{code}/confirmation.pdf` | Downloadable appointment confirmation PDF |
 | Update | `PATCH /api/v1/appointments/{code}` | Update reason/channel or reschedule slot/doctor/department (atomically swaps slots & regenerates PDF) |
 | Cancel | `POST /api/v1/appointments/{code}/cancel` | Cancel appointment & release slot back to `available` |

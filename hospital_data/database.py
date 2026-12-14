@@ -100,12 +100,55 @@ def init_schema(engine: Engine) -> None:
         if "included_tests" not in pkg_cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE health_packages ADD COLUMN included_tests TEXT"))
-    if "patients" in table_names and engine.dialect.name == "postgresql":
+    if "patients" in table_names:
         pat_cols = {col["name"]: col for col in inspector.get_columns("patients")}
-        email_col = pat_cols.get("email")
-        if email_col and not email_col.get("nullable", True):
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE patients ALTER COLUMN email DROP NOT NULL"))
+        with engine.begin() as conn:
+            if "municipality" not in pat_cols:
+                conn.execute(text("ALTER TABLE patients ADD COLUMN municipality VARCHAR(100)"))
+            if "location_area" not in pat_cols:
+                conn.execute(text("ALTER TABLE patients ADD COLUMN location_area VARCHAR(100)"))
+            if engine.dialect.name == "postgresql":
+                email_col = pat_cols.get("email")
+                if email_col and not email_col.get("nullable", True):
+                    conn.execute(text("ALTER TABLE patients ALTER COLUMN email DROP NOT NULL"))
+    if "opd_visits" in table_names:
+        visit_cols = {col["name"]: col for col in inspector.get_columns("opd_visits")}
+        with engine.begin() as conn:
+            for col_name, col_ddl in (
+                ("chief_complaint", "TEXT"),
+                ("clinical_notes", "TEXT"),
+                ("examination_findings", "TEXT"),
+                ("vitals_summary", "TEXT"),
+                ("advice_and_precautions", "TEXT"),
+                ("follow_up_date", "DATE"),
+                ("recommended_tests_fee_npr", "NUMERIC(10, 2) NOT NULL DEFAULT 0.00"),
+                ("total_visit_revenue_npr", "NUMERIC(10, 2)"),
+            ):
+                if col_name not in visit_cols:
+                    conn.execute(text(f"ALTER TABLE opd_visits ADD COLUMN {col_name} {col_ddl}"))
+            if engine.dialect.name == "postgresql":
+                for nullable_col in (
+                    "check_in_time",
+                    "consultation_start_time",
+                    "consultation_end_time",
+                    "waiting_time_minutes",
+                    "appointment_delay_minutes",
+                    "consultation_duration_minutes",
+                ):
+                    col_meta = visit_cols.get(nullable_col)
+                    if col_meta and not col_meta.get("nullable", True):
+                        conn.execute(
+                            text(f"ALTER TABLE opd_visits ALTER COLUMN {nullable_col} DROP NOT NULL")
+                        )
+    if "prescriptions" in table_names:
+        rx_cols = {col["name"] for col in inspector.get_columns("prescriptions")}
+        with engine.begin() as conn:
+            if "route" not in rx_cols:
+                conn.execute(
+                    text("ALTER TABLE prescriptions ADD COLUMN route VARCHAR(40) NOT NULL DEFAULT 'Oral'")
+                )
+            if "timing" not in rx_cols:
+                conn.execute(text("ALTER TABLE prescriptions ADD COLUMN timing VARCHAR(80)"))
 
     sync_schema_comments(engine)
 

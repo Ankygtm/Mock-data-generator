@@ -2,10 +2,42 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, time
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+
+_PLACEHOLDER_TEXT_VALUES: frozenset[str] = frozenset(
+    {
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "nil",
+        "unknown",
+        "not provided",
+        "not specified",
+        "not available",
+        "tbd",
+        "pending",
+        "placeholder",
+        "default",
+        "anonymous",
+        "guest",
+        "patient",
+        "new patient",
+        "user",
+        "test",
+        "test user",
+        "test patient",
+        "self",
+        "string",
+        "-",
+        "--",
+        "---",
+    }
+)
 
 
 class HealthCheckResponse(BaseModel):
@@ -172,12 +204,24 @@ class MedicalHistoryIn(BaseModel):
     condition_name: str = Field(..., min_length=1, max_length=120)
     condition_status: Literal["active", "resolved", "under_monitoring"] = "active"
     severity: Literal["mild", "moderate", "severe"] = "mild"
-    current_medications: str = Field(default="None reported", max_length=500)
-    known_allergies: str = Field(default="None known", max_length=500)
+    current_medications: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): current medications.",
+    )
+    known_allergies: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): known allergies.",
+    )
     previous_diagnoses: str = Field(default="Reported by patient during intake", max_length=500)
     previous_consultations: str = Field(default="Initial intake history", max_length=500)
     recorded_date: Optional[date] = None
-    notes: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): additional medical history notes.",
+    )
 
 
 class MedicalHistoryOut(BaseModel):
@@ -210,18 +254,134 @@ class PatientLookupRequest(BaseModel):
 
 
 class PatientCreateRequest(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=120)
-    date_of_birth: date
-    gender: Literal["Male", "Female", "Other"]
-    phone_number: str = Field(..., min_length=6, max_length=30)
-    email: Optional[str] = Field(default=None, max_length=150)
-    address: str = Field(..., min_length=3, max_length=255)
-    blood_group: Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "Unknown"] = "Unknown"
-    medical_histories: list[MedicalHistoryIn] = Field(default_factory=list, max_length=20)
-    existing_conditions: list[str] = Field(default_factory=list, max_length=20)
-    known_allergies: Optional[str] = Field(default=None, max_length=500)
-    current_medications: Optional[str] = Field(default=None, max_length=500)
-    medical_history_notes: Optional[str] = Field(default=None, max_length=500)
+    full_name: str = Field(
+        ...,
+        min_length=2,
+        max_length=120,
+        description="REQUIRED basic information: patient's real full name collected directly from the patient. Blank or placeholder values are rejected.",
+    )
+    date_of_birth: date = Field(
+        ...,
+        validation_alias=AliasChoices("date_of_birth", "dob"),
+        description="REQUIRED basic information: patient's date of birth (YYYY-MM-DD, accepts 'date_of_birth' or 'dob').",
+    )
+    gender: Literal["Male", "Female", "Other"] = Field(
+        ...,
+        description="REQUIRED basic information: patient's gender ('Male', 'Female', or 'Other').",
+    )
+    phone_number: str = Field(
+        ...,
+        min_length=6,
+        max_length=30,
+        description="REQUIRED basic information: patient's contact phone number collected directly from the patient.",
+    )
+    email: Optional[str] = Field(
+        default=None,
+        max_length=150,
+        description="Optional email address.",
+    )
+    address: str = Field(
+        ...,
+        min_length=3,
+        max_length=255,
+        description="REQUIRED basic information: patient's residential address collected directly from the patient. Blank or placeholder values are rejected.",
+    )
+    blood_group: Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "Unknown"] = Field(
+        default="Unknown",
+        description="Optional blood group (defaults to 'Unknown').",
+    )
+    medical_histories: list[MedicalHistoryIn] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional structured medical history entries.",
+    )
+    existing_conditions: list[str] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional list of existing medical condition names.",
+    )
+    known_allergies: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): known allergies summary. Omit or pass null/empty if not provided.",
+    )
+    current_medications: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): current medications summary. Omit or pass null/empty if not provided.",
+    )
+    medical_history_notes: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional (not required): intake medical history notes. Omit or pass null/empty if not provided.",
+    )
+
+    @field_validator("gender", mode="before")
+    @classmethod
+    def _normalize_gender(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.lower() in ("male", "female", "other"):
+                return stripped.title()
+            return stripped
+        return value
+
+    @model_validator(mode="after")
+    def _validate_required_basic_info(self) -> PatientCreateRequest:
+        cleaned_name = " ".join(self.full_name.strip().split())
+        if (
+            len(cleaned_name) < 2
+            or not any(ch.isalpha() for ch in cleaned_name)
+            or cleaned_name.lower() in _PLACEHOLDER_TEXT_VALUES
+        ):
+            raise ValueError(
+                "full_name is required basic information; provide the patient's real name."
+            )
+        self.full_name = cleaned_name
+
+        cleaned_addr = " ".join(self.address.strip().split())
+        if (
+            len(cleaned_addr) < 3
+            or not any(ch.isalnum() for ch in cleaned_addr)
+            or cleaned_addr.lower() in _PLACEHOLDER_TEXT_VALUES
+            or cleaned_addr.lower() == "address"
+        ):
+            raise ValueError(
+                "address is required basic information; provide the patient's residential address."
+            )
+        self.address = cleaned_addr
+
+        cleaned_phone = self.phone_number.strip()
+        if not cleaned_phone or cleaned_phone.lower() in _PLACEHOLDER_TEXT_VALUES:
+            raise ValueError(
+                "phone_number is required basic information; provide a valid contact phone number."
+            )
+        digits = re.sub(r"\D+", "", cleaned_phone)
+        if not (7 <= len(digits) <= 15) or len(set(digits)) == 1:
+            raise ValueError(
+                "phone_number must contain 7 to 15 valid digits and cannot be a repeated-digit placeholder."
+            )
+        self.phone_number = cleaned_phone
+
+        if self.date_of_birth > date.today():
+            raise ValueError("date_of_birth cannot be in the future.")
+
+        if self.email is not None:
+            cleaned_email = self.email.strip()
+            if not cleaned_email or cleaned_email.lower() in _PLACEHOLDER_TEXT_VALUES:
+                self.email = None
+            elif not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned_email):
+                raise ValueError("email must be a valid email address when provided.")
+            else:
+                self.email = cleaned_email
+
+        for opt_attr in ("known_allergies", "current_medications", "medical_history_notes"):
+            val = getattr(self, opt_attr)
+            if isinstance(val, str):
+                stripped_val = val.strip()
+                setattr(self, opt_attr, stripped_val or None)
+
+        return self
 
 
 class PatientOut(BaseModel):
@@ -233,6 +393,8 @@ class PatientOut(BaseModel):
     phone_number: str
     email: Optional[str] = None
     address: str
+    municipality: Optional[str] = None
+    location_area: Optional[str] = None
     blood_group: str
     registration_date: date
     registration_type: str
@@ -245,6 +407,18 @@ class PatientLookupResponse(BaseModel):
     allergy_summary: list[str] = Field(default_factory=list)
     medication_summary: list[str] = Field(default_factory=list)
     next_action: Literal["use_existing_patient", "register_new_patient"]
+    required_registration_fields: list[str] = Field(
+        default_factory=list,
+        description="Required basic information fields that must be asked from the patient before calling POST /api/v1/patients when exists is false.",
+    )
+    optional_registration_fields: list[str] = Field(
+        default_factory=list,
+        description="Optional registration fields that may be collected when exists is false.",
+    )
+    message: Optional[str] = Field(
+        default=None,
+        description="Actionable guidance for the caller or booking agent.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +532,57 @@ class AppointmentConfirmationResponse(BaseModel):
     auto_assigned: bool = False
     assignment_note: Optional[str] = None
     confirmation_pdf_url: str
+    ticket_download_url: str = Field(
+        ...,
+        description="Direct downloadable PDF ticket link for this appointment.",
+    )
     confirmation_pdf_path: str
+    visit_code: Optional[str] = None
+    visit_status: Optional[str] = None
+    tables_updated: list[str] = Field(default_factory=list)
+    message: str
+
+
+class AppointmentLookupQuery(BaseModel):
+    appointment_code: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description=(
+            "Appointment code (e.g., APT-00001) to retrieve a single appointment's details "
+            "and ticket_download_url. At least one of 'appointment_code' or 'patient_code' is required."
+        ),
+    )
+    patient_code: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Patient code (e.g., PAT-0001) to list all upcoming active appointments for that patient with "
+            "ticket_download_url. At least one of 'appointment_code' or 'patient_code' is required."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_code_or_patient_code(self) -> AppointmentLookupQuery:
+        cleaned_code = (self.appointment_code or "").strip()
+        cleaned_patient_code = (self.patient_code or "").strip()
+        self.appointment_code = cleaned_code or None
+        self.patient_code = cleaned_patient_code or None
+        if self.appointment_code is None and self.patient_code is None:
+            raise ValueError(
+                "At least one of 'appointment_code' or 'patient_code' is required."
+            )
+        return self
+
+
+class AppointmentLookupResponse(BaseModel):
+    lookup_by: Literal["appointment_code", "patient_code"]
+    total: int
+    appointment: Optional[AppointmentConfirmationResponse] = None
+    appointments: list[AppointmentConfirmationResponse] = Field(default_factory=list)
+    ticket_download_url: Optional[str] = Field(
+        default=None,
+        description="Direct PDF ticket download link when looked up by appointment_code.",
+    )
     message: str
 
 
@@ -373,6 +597,9 @@ class AppointmentCancelResponse(BaseModel):
     cancellation_reason: str
     released_slot_id: int
     released_slot_status: str
+    visit_code: Optional[str] = None
+    visit_status: Optional[str] = None
+    tables_updated: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -415,3 +642,250 @@ class LabReportOut(BaseModel):
     order_status: str
     ordered_at: datetime
     result_summary: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Doctor Digital Consultation, Prescriptions, Tests & Revenue
+# ---------------------------------------------------------------------------
+
+
+class DiagnosisIn(BaseModel):
+    diagnosis_name: str = Field(..., min_length=2, max_length=150)
+    icd10_code: str = Field(default="R69", min_length=2, max_length=20)
+    diagnosis_type: Literal["primary", "secondary"] = "primary"
+    severity: Literal["mild", "moderate", "severe"] = "moderate"
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class PrescriptionIn(BaseModel):
+    medication_name: str = Field(..., min_length=2, max_length=150)
+    dosage: str = Field(..., min_length=1, max_length=60)
+    frequency: str = Field(..., min_length=1, max_length=60)
+    route: str = Field(default="Oral", min_length=1, max_length=40)
+    timing: Optional[str] = Field(default=None, max_length=80)
+    duration_days: int = Field(..., ge=1, le=365)
+    instructions: Optional[str] = Field(default=None, max_length=500)
+
+
+class RecommendedTestIn(BaseModel):
+    test_name: str = Field(..., min_length=2, max_length=150)
+    test_category: str = Field(default="General Diagnostics", min_length=2, max_length=60)
+    priority: Literal["routine", "urgent"] = "routine"
+    test_fee_npr: float = Field(default=500.0, gt=0)
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+
+class OpdVisitConfirmRequest(BaseModel):
+    doctor_id: Optional[int] = Field(default=None, ge=1)
+    chief_complaint: Optional[str] = Field(default=None, max_length=500)
+    clinical_notes: Optional[str] = Field(default=None, max_length=2000)
+    examination_findings: Optional[str] = Field(default=None, max_length=2000)
+    vitals_summary: Optional[str] = Field(default=None, max_length=500)
+    advice_and_precautions: Optional[str] = Field(default=None, max_length=2000)
+    follow_up_date: Optional[date] = None
+    known_allergies: Optional[str] = Field(default=None, max_length=500)
+    diagnoses: list[DiagnosisIn] = Field(default_factory=list, max_length=15)
+    prescriptions: list[PrescriptionIn] = Field(default_factory=list, max_length=25)
+    recommended_tests: list[RecommendedTestIn] = Field(default_factory=list, max_length=20)
+    consultation_duration_minutes: int = Field(default=20, ge=5, le=180)
+
+
+class DiagnosisOut(BaseModel):
+    diagnosis_code: str
+    icd10_code: str
+    diagnosis_name: str
+    diagnosis_type: str
+    severity: str
+    notes: str
+    diagnosed_at: datetime
+
+
+class PrescriptionOut(BaseModel):
+    prescription_code: str
+    medication_name: str
+    dosage: str
+    frequency: str
+    route: str
+    timing: Optional[str] = None
+    duration_days: int
+    instructions: str
+    prescribed_at: datetime
+    doctor_name: Optional[str] = None
+    visit_code: Optional[str] = None
+    visit_date: Optional[date] = None
+
+
+class RecommendedTestOut(BaseModel):
+    lab_order_code: str
+    sample_id: Optional[str] = None
+    bill_receipt_number: Optional[str] = None
+    report_access_password: Optional[str] = None
+    test_name: str
+    test_category: str
+    priority: str
+    order_status: str
+    test_fee_npr: float
+    currency: str = "NPR"
+    ordered_at: datetime
+    result_summary: Optional[str] = None
+
+
+class OpdVisitRevenueOut(BaseModel):
+    consultation_fee_npr: float
+    recommended_tests_fee_npr: float
+    total_visit_revenue_npr: float
+    currency: str = "NPR"
+
+
+class OpdVisitDetailOut(BaseModel):
+    visit_id: int
+    visit_code: str
+    appointment_id: int
+    appointment_code: str
+    patient_id: int
+    patient_code: str
+    patient_name: str
+    patient_registration_type: str
+    doctor_id: int
+    doctor_name: str
+    department_id: int
+    department_name: str
+    visit_date: date
+    scheduled_time: time
+    visit_type: str
+    visit_status: str
+    chief_complaint: Optional[str] = None
+    clinical_notes: Optional[str] = None
+    examination_findings: Optional[str] = None
+    vitals_summary: Optional[str] = None
+    advice_and_precautions: Optional[str] = None
+    follow_up_date: Optional[date] = None
+    diagnoses: list[DiagnosisOut] = Field(default_factory=list)
+    prescriptions: list[PrescriptionOut] = Field(default_factory=list)
+    recommended_tests: list[RecommendedTestOut] = Field(default_factory=list)
+    revenue: OpdVisitRevenueOut
+    tables_updated: list[str] = Field(default_factory=list)
+
+
+class PatientPrescriptionsResponse(BaseModel):
+    patient: PatientOut
+    total_visits: int
+    total_prescriptions: int
+    visits: list[OpdVisitDetailOut] = Field(default_factory=list)
+
+
+class PatientClinicalSummaryResponse(BaseModel):
+    patient: PatientOut
+    total_visits: int
+    completed_visits: int
+    pending_visits: int
+    known_allergies: list[str] = Field(default_factory=list)
+    active_conditions: list[str] = Field(default_factory=list)
+    current_medications: list[str] = Field(default_factory=list)
+    last_visit: Optional[OpdVisitDetailOut] = None
+    visit_history: list[OpdVisitDetailOut] = Field(default_factory=list)
+    summary_text: str
+
+
+# ---------------------------------------------------------------------------
+# Stakeholder Patient Intelligence Analytics (OPD, Prescriptions, Tests, Revenue)
+# ---------------------------------------------------------------------------
+
+
+class DateRangeOut(BaseModel):
+    start_date: date
+    end_date: date
+    scope: str
+    label: str
+
+
+class DepartmentOpdStatsOut(BaseModel):
+    department_id: int
+    department_name: str
+    total_visits: int
+    completed_visits: int
+    pending_visits: int
+    cancelled_visits: int
+    completed_consultation_revenue_npr: float
+    recommended_tests_revenue_npr: float
+    total_revenue_npr: float
+
+
+class OpdVisitIntelligenceOut(BaseModel):
+    total_opd_visits: int
+    completed_opd_visits: int
+    pending_opd_visits: int
+    checked_in_opd_visits: int
+    cancelled_opd_visits: int
+    no_show_opd_visits: int
+    by_department: list[DepartmentOpdStatsOut] = Field(default_factory=list)
+
+
+class RevenueIntelligenceOut(BaseModel):
+    completed_consultation_revenue_npr: float
+    recommended_tests_revenue_npr: float
+    total_realized_revenue_npr: float
+    projected_pending_consultation_revenue_npr: float
+    total_recommended_tests_ordered: int
+    currency: str = "NPR"
+
+
+class ReturningPatientIntelligenceOut(BaseModel):
+    total_unique_patients_visited: int
+    total_returning_patients: int
+    total_new_patients: int
+    returning_patient_rate_pct: float
+    repeat_visits_within_range: int
+
+
+class DiseaseIntelligenceItemOut(BaseModel):
+    disease_name: str
+    icd10_code: Optional[str] = None
+    case_count: int
+    unique_patients: int
+    share_pct: float
+    top_department: Optional[str] = None
+
+
+class PrescriptionIntelligenceOut(BaseModel):
+    total_prescriptions_issued: int
+    unique_medications_prescribed: int
+    top_prescribed_medications: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RecommendedTestsIntelligenceOut(BaseModel):
+    total_tests_recommended: int
+    total_tests_revenue_npr: float
+    top_recommended_tests: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class LocationMunicipalityStatsOut(BaseModel):
+    municipality: str
+    unique_patients: int
+    total_opd_visits: int
+    share_pct: float
+
+
+class LocationAreaStatsOut(BaseModel):
+    location_area: str
+    municipality: str
+    unique_patients: int
+    total_opd_visits: int
+
+
+class LocationWiseIntelligenceOut(BaseModel):
+    by_municipality: list[LocationMunicipalityStatsOut] = Field(default_factory=list)
+    by_area: list[LocationAreaStatsOut] = Field(default_factory=list)
+    top_location: Optional[str] = None
+
+
+class PatientIntelligenceResponse(BaseModel):
+    date_range: DateRangeOut
+    opd_visits: OpdVisitIntelligenceOut
+    revenue: RevenueIntelligenceOut
+    returning_patients: ReturningPatientIntelligenceOut
+    most_common_disease: Optional[DiseaseIntelligenceItemOut] = None
+    top_diseases: list[DiseaseIntelligenceItemOut] = Field(default_factory=list)
+    prescription_summary: PrescriptionIntelligenceOut
+    recommended_tests_summary: RecommendedTestsIntelligenceOut
+    location_wise_patients: LocationWiseIntelligenceOut

@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -58,6 +59,26 @@ INFO_PAGE_PATHS: list[str] = [
     "/lab-reports",
 ]
 
+_SPA_ERROR_MARKERS = (
+    "something went wrong",
+    "please refresh the page",
+    "please refresh",
+    "please reload",
+    "reload the page",
+    "reload this page",
+    "try again later",
+    "failed to load",
+    "error loading",
+    "unable to load",
+    "network error",
+    "unexpected error",
+    "application error",
+    "chunkloaderror",
+    "page not found",
+    "404 not found",
+    "please wait while we load",
+)
+
 _STOP_BOILERPLATE_MARKERS = (
     "Send an Inquiry",
     "Request a call back",
@@ -70,10 +91,111 @@ _STOP_BOILERPLATE_MARKERS = (
     "NABH International Accredited · First in Nepal",
 )
 
+_NOISE_TEXT_PATTERNS = _SPA_ERROR_MARKERS + (
+    "send an inquiry",
+    "request a call back",
+    "we use cookies",
+    "accept all",
+    "reject all",
+    "© 2026 nepal mediciti",
+    "© 2025 nepal mediciti",
+    "get in touch",
+    "nabh international accredited · first in nepal",
+    "leave your details and we'll reach out",
+    "leave your details and we’ll reach out",
+    "fill in the form and our team will get back to you",
+    "we're here to help — reach us any time",
+    "we’re here to help — reach us any time",
+    "tap each pillar to explore",
+    "click any document to open it",
+    "share doctor profile",
+    "talk to our team or book a consultation",
+    "book a secure video appointment with a nepal mediciti specialist in just a couple of minutes",
+    "get care now",
+)
+
+_EXACT_NOISE_TEXTS = {
+    "loading",
+    "loading...",
+    "loading…",
+    "please wait",
+    "please wait...",
+    "please wait…",
+    "read more",
+    "see more...",
+    "see more…",
+    "see less",
+    "call now",
+    "book now",
+    "add to health plan",
+}
+
 
 def _clean_text(text: str) -> str:
     unescaped = html_lib.unescape(text or "")
     return re.sub(r"\s+", " ", unescaped).strip()
+
+
+def _is_noise_text(text: str) -> bool:
+    """Return True if text is an SPA error, loading placeholder, or UI boilerplate."""
+    cleaned = _clean_text(text)
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _EXACT_NOISE_TEXTS:
+        return True
+    if any(marker in low for marker in _NOISE_TEXT_PATTERNS):
+        return True
+    return False
+
+
+def _clean_complete_sentences(text: str, max_chars: Optional[int] = None) -> str:
+    """Normalize spacing without chopping mid-word; optionally bound at a sentence boundary."""
+    cleaned = _clean_text(text)
+    cleaned = re.sub(r"\.([A-Z])", r". \1", cleaned)
+    if max_chars is None or len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    last_end = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+    if last_end >= max_chars // 2:
+        return window[: last_end + 1].strip()
+    last_space = window.rfind(" ")
+    if last_space > 0:
+        return window[:last_space].rstrip(",;:-") + "."
+    return window
+
+
+def _detect_spa_error(dom_html: str) -> Optional[str]:
+    """Detect client-side React error boundaries, reload prompts, or unready DOMs."""
+    soup = BeautifulSoup(dom_html or "", "html.parser")
+    root = _strip_chrome_noise(soup)
+    visible = _clean_text(root.get_text(" ", strip=True))
+    low = visible.lower()
+
+    if len(visible) < 40:
+        return f"visible text too short ({len(visible)} chars)"
+    if low in ("loading", "loading...", "loading…", "please wait", "please wait..."):
+        return f"unhydrated loading placeholder ({visible!r})"
+
+    strong_markers = (
+        "something went wrong",
+        "please refresh",
+        "please reload",
+        "reload the page",
+        "reload this page",
+        "try again later",
+        "chunkloaderror",
+    )
+    for marker in strong_markers:
+        if marker in low:
+            return f"SPA error marker detected: {marker!r}"
+
+    if len(visible) < 600:
+        for marker in _SPA_ERROR_MARKERS:
+            if marker in low:
+                return f"short error page detected: {marker!r}"
+
+    return None
 
 
 def _parse_npr_amount(text: str) -> Optional[int]:
@@ -104,11 +226,14 @@ def render_dom_with_chrome(
     chrome_bin: str = DEFAULT_CHROME_BIN,
     budget_ms: int = 8500,
     timeout_sec: int = 35,
-    retries: int = 1,
+    retries: int = 2,
 ) -> str:
     """Render a client-side SPA page using headless Google Chrome and return DOM HTML."""
     last_err: Optional[Exception] = None
     for attempt in range(retries + 1):
+        if attempt > 0:
+            time.sleep(1.5)
+        cur_budget = budget_ms + attempt * 4000
         with tempfile.TemporaryDirectory(prefix="nmc_chrome_") as tmp_dir:
             cmd = [
                 chrome_bin,
@@ -119,7 +244,7 @@ def render_dom_with_chrome(
                 "--incognito",
                 "--disable-extensions",
                 f"--user-data-dir={tmp_dir}",
-                f"--virtual-time-budget={budget_ms}",
+                f"--virtual-time-budget={cur_budget}",
                 "--dump-dom",
                 url,
             ]
@@ -128,15 +253,22 @@ def render_dom_with_chrome(
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=timeout_sec,
+                    timeout=timeout_sec + attempt * 5,
                     check=False,
                 )
                 dom = proc.stdout or ""
                 if len(dom) > 1500 and '<div id="root"></div>' not in dom:
-                    return dom
-                last_err = RuntimeError(
-                    f"Empty or unhydrated DOM for {url} (attempt {attempt + 1}, len={len(dom)})"
-                )
+                    spa_err = _detect_spa_error(dom)
+                    if spa_err is None:
+                        return dom
+                    last_err = RuntimeError(
+                        f"SPA error on {url} (attempt {attempt + 1}): {spa_err}"
+                    )
+                    logger.warning("Retrying %s after SPA error (%s)", url, spa_err)
+                else:
+                    last_err = RuntimeError(
+                        f"Empty or unhydrated DOM for {url} (attempt {attempt + 1}, len={len(dom)})"
+                    )
             except Exception as exc:
                 last_err = exc
     raise RuntimeError(f"Failed to render {url}: {last_err}")
@@ -322,35 +454,233 @@ def parse_wellness_packages(dom_html: str) -> dict[str, Any]:
     return {"packages": packages}
 
 
-def parse_package_detail(dom_html: str, base_pkg: dict[str, Any]) -> dict[str, Any]:
-    """Enrich a health package with full description & test inclusions from its detail page."""
+def parse_department_detail(dom_html: str, base_dept: dict[str, Any]) -> dict[str, Any]:
+    """Enrich a department with complete non-truncated overview and offered services."""
     soup = BeautifulSoup(dom_html, "html.parser")
     root = _strip_chrome_noise(soup)
-    lines = [_clean_text(s) for s in root.stripped_strings]
-    lines = [ln for ln in lines if ln and not any(m in ln for m in _STOP_BOILERPLATE_MARKERS)]
 
+    dept_name = _clean_text(base_dept.get("name", ""))
+    stop_headings = {
+        "our consultants",
+        "our doctors",
+        "more specialties",
+        "more specialities",
+        "other centers of excellence",
+        "ratings & reviews",
+        "get care now",
+        "request a call back",
+        "related",
+    }
+    sub_section_headers = {
+        "overview",
+        "services",
+        "sub-specialties",
+        "sub-specialities",
+        "facilities",
+        "treatments offered",
+        "conditions treated",
+        "procedures",
+    }
+    inline_subheadings = {
+        "key procedures",
+        "why choose this department",
+        "our approach",
+        "clinical focus",
+    }
+
+    overview_paras: list[str] = []
+    services_offered: list[str] = []
+    seen_overview_low: set[str] = set()
+    seen_services_low: set[str] = set()
+    current_mode = "overview"
+    pending_bullet: Optional[str] = None
+
+    def _flush_pending_bullet() -> None:
+        nonlocal pending_bullet
+        if pending_bullet:
+            cleaned = pending_bullet.strip()
+            low = cleaned.lower()
+            if cleaned and not _is_noise_text(cleaned) and low not in seen_services_low:
+                seen_services_low.add(low)
+                services_offered.append(cleaned)
+            pending_bullet = None
+
+    for tag in root.find_all(["h1", "h2", "h3", "h4", "p", "li"]):
+        if tag.name == "li" and tag.find(["p", "h2", "h3", "h4"]):
+            continue
+        txt = _clean_text(tag.get_text(" ", strip=True))
+        if not txt or _is_noise_text(txt):
+            continue
+        low = txt.lower()
+
+        if tag.name == "h1" and low == dept_name.lower():
+            continue
+        if any(low == sh or low.startswith(sh) for sh in stop_headings):
+            _flush_pending_bullet()
+            break
+
+        if tag.name in ("h2", "h3", "h4"):
+            _flush_pending_bullet()
+            if low == "overview":
+                current_mode = "overview"
+                continue
+            if low in ("services", "sub-specialties", "sub-specialities", "facilities", "treatments offered", "conditions treated", "procedures"):
+                current_mode = "services"
+                continue
+            if low in sub_section_headers or low in inline_subheadings:
+                continue
+
+        # Skip truncated hero previews ending in ellipsis when full overview follows
+        if txt.endswith(("...", "…")) and len(txt) < 320:
+            continue
+
+        if current_mode == "overview":
+            if low in inline_subheadings or low.startswith("the department delivers") or low.endswith(":"):
+                continue
+            if len(txt) >= 35 and low not in seen_overview_low:
+                # Replace shorter prefix if an expanded paragraph matches
+                prefix = low[:45]
+                if any(existing.startswith(prefix) or prefix in existing for existing in seen_overview_low):
+                    continue
+                seen_overview_low.add(low)
+                overview_paras.append(txt)
+        else:
+            # Services / Facilities / Treatments list items
+            is_bullet = txt.startswith(("•", "-", "–", "*")) or tag.name == "li"
+            clean_item = txt.lstrip("•-–* ").strip()
+            if not clean_item:
+                continue
+            if txt.startswith(("•", "-", "–", "*")):
+                _flush_pending_bullet()
+                pending_bullet = clean_item
+            elif pending_bullet is not None and tag.name == "p" and len(clean_item) < 90 and ":" not in clean_item:
+                # Continuation fragment of wrapped bullet line (e.g. "Intervention (PCI), available 24/7")
+                pending_bullet = f"{pending_bullet} {clean_item}"
+            else:
+                _flush_pending_bullet()
+                if (is_bullet or ":" in clean_item) and len(clean_item) >= 8:
+                    c_low = clean_item.lower()
+                    if c_low not in seen_services_low and not c_low.startswith("the department provides"):
+                        seen_services_low.add(c_low)
+                        services_offered.append(clean_item)
+
+    _flush_pending_bullet()
+
+    enriched = dict(base_dept)
+    if overview_paras:
+        enriched["description"] = _clean_complete_sentences(" ".join(overview_paras))
+    else:
+        base_desc = _clean_text(base_dept.get("description", ""))
+        if base_desc.endswith(("...", "…")):
+            base_desc = _clean_complete_sentences(base_desc.rstrip(".… "))
+        enriched["description"] = base_desc
+    if services_offered:
+        enriched["services_offered"] = services_offered[:30]
+    return enriched
+
+
+def parse_package_detail(dom_html: str, base_pkg: dict[str, Any]) -> dict[str, Any]:
+    """Enrich a health package with complete description, tests, and preparation tips."""
+    soup = BeautifulSoup(dom_html, "html.parser")
+    root = _strip_chrome_noise(soup)
+
+    pkg_name_low = _clean_text(base_pkg.get("name", "")).lower()
+    stop_headings = (
+        "more wellness packages",
+        "more health packages",
+        "related packages",
+        "other packages",
+        "get care now",
+        "request a call back",
+    )
+    prep_cues = (
+        "fast for",
+        "fasting",
+        "stay hydrated",
+        "drink plenty",
+        "avoid strenuous",
+        "avoid consuming",
+        "do not consume",
+        "empty stomach",
+        "hours before",
+        "24 hours before",
+    )
+
+    overview_paras: list[str] = []
     included_tests: list[str] = []
-    full_desc_parts: list[str] = []
-    for ln in lines:
-        if len(ln) > 45 and "NPR" not in ln and ln not in full_desc_parts:
-            full_desc_parts.append(ln)
-        if any(
-            kw in ln.lower()
-            for kw in (
-                "cbc", "lipid", "liver", "renal", "thyroid", "urine", "ecg",
-                "x-ray", "ultrasound", "usg", "hba1c", "glucose", "cholesterol",
-                "vitamin", "echo", "tmt", "pft", "creatinine", "bmd", "pap",
-            )
-        ) and len(ln) < 140:
-            if ln not in included_tests:
-                included_tests.append(ln)
+    preparation_tips: list[str] = []
+    seen_overview_low: set[str] = set()
+    seen_tests_low: set[str] = set()
+    seen_prep_low: set[str] = set()
+
+    section = "top"
+    for tag in root.find_all(["h1", "h2", "h3", "h4", "p", "li"]):
+        if tag.name == "li" and tag.find(["p", "h2", "h3", "h4"]):
+            continue
+        txt = _clean_text(tag.get_text(" ", strip=True))
+        if not txt or _is_noise_text(txt):
+            continue
+        low = txt.lower()
+
+        if any(low == sh or low.startswith(sh) for sh in stop_headings):
+            break
+
+        if tag.name in ("h2", "h3", "h4"):
+            if "what's included" in low or "whats included" in low or "included" == low:
+                section = "included"
+                continue
+            if "overview" in low:
+                section = "overview"
+                continue
+            if low in ("do's", "dos", "don'ts", "donts", "preparation", "instructions"):
+                section = "prep"
+                continue
+            if "how it works" in low or "relevant for" in low:
+                section = "meta"
+                continue
+
+        # Skip truncated hero preview ending in ellipsis
+        if txt.endswith(("...", "…")) and len(txt) < 350:
+            continue
+
+        if section == "included" and tag.name == "li":
+            if (
+                len(txt) < 140
+                and "package" not in low
+                and low != pkg_name_low
+                and not any(cue in low for cue in prep_cues)
+                and low not in seen_tests_low
+            ):
+                seen_tests_low.add(low)
+                included_tests.append(txt)
+        elif section == "overview" and tag.name == "p" and len(txt) > 35 and "NPR" not in txt:
+            if low not in seen_overview_low:
+                seen_overview_low.add(low)
+                overview_paras.append(txt)
+        elif section == "prep" or (len(txt) < 220 and any(cue in low for cue in prep_cues)):
+            if len(txt) >= 15 and low not in seen_prep_low:
+                seen_prep_low.add(low)
+                preparation_tips.append(txt)
+
+    # Fallback if a package page lacked an explicit <h2> Overview heading
+    if not overview_paras:
+        for tag in root.find_all("p"):
+            txt = _clean_text(tag.get_text(" ", strip=True))
+            if not txt or _is_noise_text(txt) or "NPR" in txt:
+                continue
+            if txt.endswith(("...", "…")) or any(c in txt.lower() for c in prep_cues):
+                continue
+            if len(txt) > 60 and txt.lower() not in seen_overview_low:
+                seen_overview_low.add(txt.lower())
+                overview_paras.append(txt)
 
     enriched = dict(base_pkg)
-    if full_desc_parts:
-        # Take concise overview (up to ~600 chars) without boilerplate
-        enriched["description"] = " ".join(full_desc_parts[:3])[:700]
+    if overview_paras:
+        enriched["description"] = _clean_complete_sentences(" ".join(overview_paras))
     if included_tests:
-        enriched["included_tests"] = included_tests[:25]
+        enriched["included_tests"] = included_tests[:35]
+    if preparation_tips:
+        enriched["preparation_tips"] = preparation_tips[:15]
     return enriched
 
 
@@ -555,10 +885,12 @@ def parse_doctor_profile(dom_html: str, url: str) -> Optional[dict[str, Any]]:
             sections[sec_title] = items
 
     qualifications = sections.get("Education & Qualifications", [])
-    area_of_focus = sections.get("Area of Focus", focus_items)
-    biography = " ".join(sections.get("Professional Biography", []))
-    clinical_interests = sections.get("Special Clinical Interests", [])
-    languages = sections.get("Languages Spoken", [])
+    qualifications = [q for q in sections.get("Education & Qualifications", []) if not _is_noise_text(q)]
+    area_of_focus = [a for a in sections.get("Area of Focus", focus_items) if not _is_noise_text(a)]
+    biography_parts = [b for b in sections.get("Professional Biography", []) if not _is_noise_text(b)]
+    biography = _clean_complete_sentences(" ".join(biography_parts))
+    clinical_interests = [c for c in sections.get("Special Clinical Interests", []) if not _is_noise_text(c)]
+    languages = [lg for lg in sections.get("Languages Spoken", []) if not _is_noise_text(lg)]
 
     id_match = re.search(r"/(\d+)$", url.rstrip("/"))
     source_id = int(id_match.group(1)) if id_match else None
@@ -572,7 +904,7 @@ def parse_doctor_profile(dom_html: str, url: str) -> Optional[dict[str, Any]]:
         "qualifications": qualifications,
         "clinical_interests": clinical_interests,
         "languages": languages,
-        "biography": biography[:1800],
+        "biography": biography,
         "profile_url": url,
         "appointment_schedule": appointment_schedule,
     }
@@ -588,23 +920,54 @@ def parse_info_page(dom_html: str, url: str) -> dict[str, Any]:
     heading = _clean_text(h1.get_text(" ", strip=True)) if h1 else page_title
 
     paragraphs: list[str] = []
-    seen: set[str] = set()
-    for node in root.find_all(["h2", "h3", "p", "li"]):
+    seen_lower: set[str] = set()
+    for node in root.find_all(["h2", "h3", "h4", "p", "li", "dt", "dd"]):
+        if node.name == "li" and node.find(["p", "h2", "h3", "h4"]):
+            continue
         txt = _clean_text(node.get_text(" ", strip=True))
         if not txt or len(txt) < 20:
             continue
-        if any(m in txt for m in _STOP_BOILERPLATE_MARKERS):
+        if _is_noise_text(txt):
             continue
-        if txt not in seen:
-            seen.add(txt)
-            paragraphs.append(txt)
+        low = txt.lower()
+        if low in seen_lower:
+            continue
+        # Avoid adjacent duplicate where one element wraps/repeats the other
+        if paragraphs:
+            prev = paragraphs[-1]
+            prev_low = prev.lower()
+            if low in prev_low:
+                continue
+            if prev_low in low:
+                paragraphs[-1] = txt
+                seen_lower.add(low)
+                continue
+        seen_lower.add(low)
+        paragraphs.append(txt)
+
+    if not paragraphs:
+        logger.warning("No clean informational paragraphs extracted from %s", url)
 
     return {
         "url": url,
         "title": page_title,
         "heading": heading,
-        "paragraphs": paragraphs[:60],
+        "paragraphs": paragraphs[:250],
     }
+
+
+_CATALOG_ACRONYMS = {
+    "CT", "MRI", "ENT", "ECG", "EEG", "EMG", "ICU", "NICU", "PICU",
+    "CABG", "ERCP", "IVF", "OPD", "ACL", "PCL", "ALND", "DBS", "BMD",
+    "TB", "HIV", "APD", "GERD", "PCOS", "UTI", "LASIK", "TAVI", "ECMO",
+    "TURP", "PCNL", "PRP", "HPV", "DNA", "PET", "DSA", "ORIF", "TKR",
+    "THR", "GI", "HPB", "RCT", "EUS", "UGI", "FESS", "TMS", "TMT",
+    "PFT", "USG", "LFT", "RFT", "TFT", "CBC",
+}
+
+_CATALOG_TYPO_FIXES = {
+    "Beast Radiation": "Breast Radiation",
+}
 
 
 def _slug_to_title(url: str) -> str:
@@ -618,7 +981,107 @@ def _slug_to_title(url: str) -> str:
         flags=re.I,
     )
     slug = re.sub(r"-in-kathmandu-nepal(-asia)?$", "", slug, flags=re.I)
-    return _clean_text(slug.replace("-", " ").title())
+    words = _clean_text(slug.replace("-", " ")).split()
+    formatted = [
+        w.upper() if w.upper() in _CATALOG_ACRONYMS else w.capitalize()
+        for w in words
+    ]
+    title = " ".join(formatted)
+    return _CATALOG_TYPO_FIXES.get(title, title)
+
+
+def _enrich_departments_parallel(
+    departments: list[dict[str, Any]],
+    chrome_bin: str,
+    max_workers: int,
+) -> list[dict[str, Any]]:
+    """Fetch full department detail pages in parallel while preserving list order."""
+    if not departments:
+        return departments
+    logger.info("Enriching %d department descriptions in parallel...", len(departments))
+    enriched_depts: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {
+            pool.submit(render_dom_with_chrome, dept["url"], chrome_bin): dept
+            for dept in departments
+            if dept.get("url")
+        }
+        for fut in as_completed(future_map):
+            base_dept = future_map[fut]
+            try:
+                dom = fut.result()
+                enriched_depts.append(parse_department_detail(dom, base_dept))
+            except Exception as exc:
+                logger.warning("Department enrichment skipped for %s: %s", base_dept.get("url"), exc)
+                enriched_depts.append(base_dept)
+    by_url = {d["url"]: d for d in enriched_depts if d.get("url")}
+    return [by_url.get(d.get("url", ""), d) for d in departments]
+
+
+def _enrich_packages_parallel(
+    packages: list[dict[str, Any]],
+    chrome_bin: str,
+    max_workers: int,
+) -> list[dict[str, Any]]:
+    """Fetch full health package detail pages in parallel while preserving list order."""
+    if not packages:
+        return packages
+    logger.info("Enriching %d health package descriptions in parallel...", len(packages))
+    enriched_pkgs: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {
+            pool.submit(render_dom_with_chrome, pkg["url"], chrome_bin): pkg
+            for pkg in packages
+            if pkg.get("url")
+        }
+        for fut in as_completed(future_map):
+            base_pkg = future_map[fut]
+            try:
+                dom = fut.result()
+                enriched_pkgs.append(parse_package_detail(dom, base_pkg))
+            except Exception as exc:
+                logger.warning("Package enrichment skipped for %s: %s", base_pkg.get("url"), exc)
+                enriched_pkgs.append(base_pkg)
+    by_url = {p["url"]: p for p in enriched_pkgs if p.get("url")}
+    return [by_url.get(p.get("url", ""), p) for p in packages]
+
+
+def _scrape_info_pages_parallel(
+    info_urls: list[str],
+    chrome_bin: str,
+    max_workers: int,
+) -> list[dict[str, Any]]:
+    """Scrape core hospital informational pages, dropping any that render SPA errors or empty content."""
+    logger.info("Scraping %d core hospital info pages...", len(info_urls))
+    info_pages: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {
+            pool.submit(render_dom_with_chrome, u, chrome_bin): u for u in info_urls
+        }
+        for fut in as_completed(future_map):
+            u = future_map[fut]
+            try:
+                parsed = parse_info_page(fut.result(), u)
+                if parsed.get("paragraphs"):
+                    info_pages.append(parsed)
+                else:
+                    logger.warning("Skipping info page %s with no clean content.", u)
+            except Exception as exc:
+                logger.warning("Failed scraping info page %s (omitted cleanly): %s", u, exc)
+    info_order = {u: idx for idx, u in enumerate(info_urls)}
+    info_pages.sort(key=lambda p: info_order.get(p["url"], 999))
+    return info_pages
+
+
+def _doctor_needs_refresh(doc: dict[str, Any]) -> bool:
+    bio = (doc.get("biography") or "").strip()
+    if not bio:
+        return True
+    if len(bio) >= 1790:
+        return True
+    if not bio.endswith((".", "!", "?")):
+        return True
+    return False
 
 
 def scrape_nepal_mediciti(
@@ -627,14 +1090,16 @@ def scrape_nepal_mediciti(
     max_doctors: int = 0,
     max_workers: int = 6,
     enrich_packages: bool = True,
+    enrich_departments: bool = True,
     enrich_doctors_only: bool = False,
+    refresh_incomplete: bool = False,
 ) -> dict[str, Any]:
     """Scrape public Nepal Mediciti pages via headless Chrome and write structured JSON."""
     if not Path(chrome_bin).exists():
         raise FileNotFoundError(f"Google Chrome binary not found at {chrome_bin}")
 
     existing_payload: Optional[dict[str, Any]] = None
-    if enrich_doctors_only and output_path.is_file():
+    if (enrich_doctors_only or refresh_incomplete) and output_path.is_file():
         existing_payload = json.loads(output_path.read_text(encoding="utf-8"))
 
     logger.info("Fetching sitemap from %s...", SITEMAP_URL)
@@ -649,87 +1114,112 @@ def scrape_nepal_mediciti(
 
     info_urls = [f"{BASE_URL}{p}" if p != "/" else f"{BASE_URL}/" for p in INFO_PAGE_PATHS]
 
-    if existing_payload is not None:
+    if refresh_incomplete and existing_payload is not None:
         departments = existing_payload.get("departments", [])
+        if not departments:
+            coe_dom = render_dom_with_chrome(f"{BASE_URL}/CenterOfExcellence", chrome_bin=chrome_bin)
+            departments = parse_center_of_excellence(coe_dom)
+        if enrich_departments:
+            departments = _enrich_departments_parallel(departments, chrome_bin, max_workers)
+
         packages = existing_payload.get("health_packages", [])
-        existing_info = existing_payload.get("info_pages", [])
-        # Also fetch /lab-reports if missing from existing_info
-        existing_info_urls = {p.get("url") for p in existing_info}
-        lab_url = f"{BASE_URL}/lab-reports"
-        if lab_url not in existing_info_urls:
-            logger.info("Scraping /lab-reports info page...")
-            lab_dom = render_dom_with_chrome(lab_url, chrome_bin=chrome_bin)
-            existing_info.append(parse_info_page(lab_dom, lab_url))
-        info_pages = existing_info
-    else:
-        # 1. Scrape Centers of Excellence
-        logger.info("Scraping Centers of Excellence (/CenterOfExcellence)...")
-        coe_dom = render_dom_with_chrome(f"{BASE_URL}/CenterOfExcellence", chrome_bin=chrome_bin)
-        departments = parse_center_of_excellence(coe_dom)
-        logger.info("Extracted %d departments.", len(departments))
+        if not packages:
+            pkg_dom = render_dom_with_chrome(f"{BASE_URL}/Health-Packages/Wellness", chrome_bin=chrome_bin)
+            packages = parse_wellness_packages(pkg_dom)["packages"]
+        if enrich_packages:
+            packages = _enrich_packages_parallel(packages, chrome_bin, max_workers)
 
-        # 2. Scrape Health Packages
-        logger.info("Scraping Health Packages (/Health-Packages/Wellness)...")
-        pkg_dom = render_dom_with_chrome(f"{BASE_URL}/Health-Packages/Wellness", chrome_bin=chrome_bin)
-        packages = parse_wellness_packages(pkg_dom)["packages"]
-        logger.info("Extracted %d wellness health packages.", len(packages))
+        info_pages = _scrape_info_pages_parallel(info_urls, chrome_bin, max_workers)
 
-        if enrich_packages and packages:
-            logger.info("Enriching %d health package descriptions in parallel...", len(packages))
-            enriched_pkgs: list[dict[str, Any]] = []
+        existing_docs_by_url = {
+            d["profile_url"]: d for d in existing_payload.get("doctors", []) if d.get("profile_url")
+        }
+        urls_to_fetch = [
+            u
+            for u in doctor_urls
+            if u not in existing_docs_by_url or _doctor_needs_refresh(existing_docs_by_url[u])
+        ]
+        logger.info(
+            "Refreshing %d/%d doctor profiles with incomplete/truncated bios...",
+            len(urls_to_fetch),
+            len(doctor_urls),
+        )
+        doctors_by_url = dict(existing_docs_by_url)
+        if urls_to_fetch:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_map = {
-                    pool.submit(render_dom_with_chrome, pkg["url"], chrome_bin): pkg
-                    for pkg in packages
+                    pool.submit(render_dom_with_chrome, u, chrome_bin): u for u in urls_to_fetch
                 }
-                for fut in as_completed(future_map):
-                    base_pkg = future_map[fut]
+                for completed, fut in enumerate(as_completed(future_map), start=1):
+                    u = future_map[fut]
                     try:
-                        dom = fut.result()
-                        enriched_pkgs.append(parse_package_detail(dom, base_pkg))
+                        doc = parse_doctor_profile(fut.result(), u)
+                        if doc:
+                            doctors_by_url[u] = doc
                     except Exception as exc:
-                        logger.warning("Package enrichment skipped for %s: %s", base_pkg["url"], exc)
-                        enriched_pkgs.append(base_pkg)
-            by_url = {p["url"]: p for p in enriched_pkgs}
-            packages = [by_url.get(p["url"], p) for p in packages]
+                        logger.warning("Failed refreshing doctor %s: %s", u, exc)
+                    if completed % 20 == 0 or completed == len(urls_to_fetch):
+                        logger.info("Doctor refresh progress: %d/%d", completed, len(urls_to_fetch))
+        doctors = [doctors_by_url[u] for u in doctor_urls if u in doctors_by_url]
+        # Preserve any existing doctors whose URL wasn't in sliced doctor_urls when max_doctors > 0
+        if max_doctors == 0:
+            for u, doc in existing_docs_by_url.items():
+                if u not in set(doctor_urls):
+                    doctors.append(doc)
+        doctors.sort(key=lambda d: (d.get("source_id") or 999999, d["name"]))
+    else:
+        if enrich_doctors_only and existing_payload is not None:
+            departments = existing_payload.get("departments", [])
+            packages = existing_payload.get("health_packages", [])
+            existing_info = existing_payload.get("info_pages", [])
+            existing_info_urls = {p.get("url") for p in existing_info}
+            lab_url = f"{BASE_URL}/lab-reports"
+            if lab_url not in existing_info_urls:
+                logger.info("Scraping /lab-reports info page...")
+                lab_dom = render_dom_with_chrome(lab_url, chrome_bin=chrome_bin)
+                existing_info.append(parse_info_page(lab_dom, lab_url))
+            info_pages = existing_info
+        else:
+            # 1. Scrape Centers of Excellence
+            logger.info("Scraping Centers of Excellence (/CenterOfExcellence)...")
+            coe_dom = render_dom_with_chrome(f"{BASE_URL}/CenterOfExcellence", chrome_bin=chrome_bin)
+            departments = parse_center_of_excellence(coe_dom)
+            logger.info("Extracted %d departments.", len(departments))
+            if enrich_departments:
+                departments = _enrich_departments_parallel(departments, chrome_bin, max_workers)
 
-        # 3. Scrape Info Pages in parallel
-        logger.info("Scraping %d core hospital info pages...", len(info_urls))
-        info_pages = []
+            # 2. Scrape Health Packages
+            logger.info("Scraping Health Packages (/Health-Packages/Wellness)...")
+            pkg_dom = render_dom_with_chrome(f"{BASE_URL}/Health-Packages/Wellness", chrome_bin=chrome_bin)
+            packages = parse_wellness_packages(pkg_dom)["packages"]
+            logger.info("Extracted %d wellness health packages.", len(packages))
+            if enrich_packages:
+                packages = _enrich_packages_parallel(packages, chrome_bin, max_workers)
+
+            # 3. Scrape Info Pages in parallel
+            info_pages = _scrape_info_pages_parallel(info_urls, chrome_bin, max_workers)
+
+        # 4. Scrape Doctor Profiles in parallel
+        logger.info("Scraping %d doctor profiles (workers=%d)...", len(doctor_urls), max_workers)
+        doctors = []
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             future_map = {
-                pool.submit(render_dom_with_chrome, u, chrome_bin): u for u in info_urls
+                pool.submit(render_dom_with_chrome, u, chrome_bin): u for u in doctor_urls
             }
+            completed = 0
             for fut in as_completed(future_map):
+                completed += 1
                 u = future_map[fut]
                 try:
-                    info_pages.append(parse_info_page(fut.result(), u))
+                    doc = parse_doctor_profile(fut.result(), u)
+                    if doc:
+                        doctors.append(doc)
                 except Exception as exc:
-                    logger.warning("Failed scraping info page %s: %s", u, exc)
-        info_order = {u: idx for idx, u in enumerate(info_urls)}
-        info_pages.sort(key=lambda p: info_order.get(p["url"], 999))
+                    logger.warning("Failed scraping doctor %s: %s", u, exc)
+                if completed % 30 == 0 or completed == len(doctor_urls):
+                    logger.info("Doctor scraping progress: %d/%d", completed, len(doctor_urls))
 
-    # 4. Scrape Doctor Profiles in parallel
-    logger.info("Scraping %d doctor profiles (workers=%d)...", len(doctor_urls), max_workers)
-    doctors: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        future_map = {
-            pool.submit(render_dom_with_chrome, u, chrome_bin): u for u in doctor_urls
-        }
-        completed = 0
-        for fut in as_completed(future_map):
-            completed += 1
-            u = future_map[fut]
-            try:
-                doc = parse_doctor_profile(fut.result(), u)
-                if doc:
-                    doctors.append(doc)
-            except Exception as exc:
-                logger.warning("Failed scraping doctor %s: %s", u, exc)
-            if completed % 30 == 0 or completed == len(doctor_urls):
-                logger.info("Doctor scraping progress: %d/%d", completed, len(doctor_urls))
-
-    doctors.sort(key=lambda d: (d.get("source_id") or 999999, d["name"]))
+        doctors.sort(key=lambda d: (d.get("source_id") or 999999, d["name"]))
 
     # 5. Sitemap catalog summaries (procedures, treatments, technologies, symptoms)
     def _collect_catalog(prefix: str) -> list[dict[str, str]]:
@@ -826,9 +1316,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip fetching individual package detail pages.",
     )
     parser.add_argument(
+        "--skip-department-details",
+        action="store_true",
+        help="Skip fetching individual department detail pages.",
+    )
+    parser.add_argument(
         "--enrich-doctors-only",
         action="store_true",
         help="Reuse existing departments/packages/info pages and re-scrape /lab-reports + all doctor profiles/slots.",
+    )
+    parser.add_argument(
+        "--refresh-incomplete",
+        action="store_true",
+        help="Re-scrape info pages, department/package details, and only truncated/incomplete doctor profiles.",
     )
     args = parser.parse_args(argv)
 
@@ -838,7 +1338,9 @@ def main(argv: list[str] | None = None) -> int:
         max_doctors=args.max_doctors,
         max_workers=args.workers,
         enrich_packages=not args.skip_package_details,
+        enrich_departments=not args.skip_department_details,
         enrich_doctors_only=args.enrich_doctors_only,
+        refresh_incomplete=args.refresh_incomplete,
     )
     print("Scrape complete:", json.dumps(result["counts"], indent=2))
     return 0

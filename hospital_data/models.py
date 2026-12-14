@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Tuple, Type
 
 from sqlalchemy import (
@@ -216,6 +217,18 @@ class Patient(Base):
         String(255),
         nullable=False,
         comment="Kathmandu Valley ward, locality, and municipality address.",
+    )
+    municipality = Column(
+        String(100),
+        nullable=True,
+        index=True,
+        comment="Normalized municipality/city derived from address for location-wise analytics.",
+    )
+    location_area = Column(
+        String(100),
+        nullable=True,
+        index=True,
+        comment="Normalized neighborhood/locality derived from address.",
     )
     blood_group = Column(
         String(10),
@@ -674,33 +687,33 @@ class OpdVisit(Base):
         index=True,
         comment="Foreign key referencing departments.id.",
     )
-    visit_date = Column(Date, nullable=False, index=True, comment="Date of completed OPD visit.")
+    visit_date = Column(Date, nullable=False, index=True, comment="Date of OPD visit (scheduled or completed).")
     scheduled_time = Column(Time, nullable=False, comment="Originally scheduled appointment time.")
-    check_in_time = Column(DateTime, nullable=False, comment="Patient OPD check-in timestamp.")
+    check_in_time = Column(DateTime, nullable=True, comment="Patient OPD check-in timestamp (null while pending).")
     consultation_start_time = Column(
         DateTime,
-        nullable=False,
-        comment="Timestamp when doctor began consultation (>= check_in_time).",
+        nullable=True,
+        comment="Timestamp when doctor began consultation (>= check_in_time; null until completed).",
     )
     consultation_end_time = Column(
         DateTime,
-        nullable=False,
-        comment="Timestamp when consultation finished (> consultation_start_time).",
+        nullable=True,
+        comment="Timestamp when consultation finished (> consultation_start_time; null until completed).",
     )
     waiting_time_minutes = Column(
         Integer,
-        nullable=False,
-        comment="Minutes waited between check_in_time and consultation_start_time.",
+        nullable=True,
+        comment="Minutes waited between check_in_time and consultation_start_time (null until completed).",
     )
     appointment_delay_minutes = Column(
         Integer,
-        nullable=False,
-        comment="Minutes consultation_start_time occurred after scheduled_time (>= 0).",
+        nullable=True,
+        comment="Minutes consultation_start_time occurred after scheduled_time (>= 0; null until completed).",
     )
     consultation_duration_minutes = Column(
         Integer,
-        nullable=False,
-        comment="Consultation length in minutes.",
+        nullable=True,
+        comment="Consultation length in minutes (null until completed).",
     )
     visit_type = Column(
         String(30),
@@ -722,7 +735,49 @@ class OpdVisit(Base):
         String(30),
         nullable=False,
         default="completed",
-        comment="Encounter status (completed).",
+        index=True,
+        comment="Encounter status (pending | checked_in | completed | cancelled | no_show).",
+    )
+    chief_complaint = Column(
+        Text,
+        nullable=True,
+        comment="Presenting chief complaint confirmed by doctor.",
+    )
+    clinical_notes = Column(
+        Text,
+        nullable=True,
+        comment="Doctor clinical assessment and history of present illness.",
+    )
+    examination_findings = Column(
+        Text,
+        nullable=True,
+        comment="Physical examination findings recorded by doctor.",
+    )
+    vitals_summary = Column(
+        Text,
+        nullable=True,
+        comment="Optional vitals recorded during visit (e.g., BP, HR, Temp, SpO2, Weight).",
+    )
+    advice_and_precautions = Column(
+        Text,
+        nullable=True,
+        comment="Doctor lifestyle advice, diet guidance, and warning precautions.",
+    )
+    follow_up_date = Column(
+        Date,
+        nullable=True,
+        comment="Recommended follow-up appointment date.",
+    )
+    recommended_tests_fee_npr = Column(
+        Numeric(10, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        comment="Total NPR fee of diagnostic tests recommended during this OPD visit.",
+    )
+    total_visit_revenue_npr = Column(
+        Numeric(10, 2),
+        nullable=True,
+        comment="Total visit revenue in NPR (consultation_fee_npr + recommended_tests_fee_npr).",
     )
     is_synthetic = Column(
         Boolean,
@@ -747,84 +802,9 @@ class OpdVisit(Base):
     patient = relationship("Patient")
     doctor = relationship("Doctor")
     department = relationship("Department")
-    vitals = relationship("VisitVital", back_populates="visit", uselist=False)
     diagnoses = relationship("Diagnosis", back_populates="visit")
     prescriptions = relationship("Prescription", back_populates="visit")
     lab_orders = relationship("LabOrder", back_populates="visit")
-
-
-class VisitVital(Base):
-    __tablename__ = "visit_vitals"
-    __table_args__ = {
-        "comment": "Synthetic triage vital signs recorded 1-to-1 for each completed OPD visit.",
-    }
-
-    id = Column(Integer, primary_key=True, autoincrement=True, comment="Surrogate primary key.")
-    vital_code = Column(
-        String(32),
-        unique=True,
-        nullable=False,
-        index=True,
-        comment="Unique vital measurement code (e.g., VIT-00001).",
-    )
-    visit_id = Column(
-        Integer,
-        ForeignKey("opd_visits.id"),
-        unique=True,
-        nullable=False,
-        index=True,
-        comment="1-to-1 foreign key referencing opd_visits.id.",
-    )
-    patient_id = Column(
-        Integer,
-        ForeignKey("patients.id"),
-        nullable=False,
-        index=True,
-        comment="Foreign key referencing patients.id.",
-    )
-    recorded_at = Column(DateTime, nullable=False, comment="Timestamp when vitals were taken.")
-    systolic_bp = Column(
-        Integer,
-        nullable=False,
-        comment="Systolic blood pressure in mmHg (> diastolic_bp).",
-    )
-    diastolic_bp = Column(
-        Integer,
-        nullable=False,
-        comment="Diastolic blood pressure in mmHg.",
-    )
-    heart_rate = Column(Integer, nullable=False, comment="Heart rate in beats per minute (bpm).")
-    body_temperature_c = Column(
-        Numeric(4, 1),
-        nullable=False,
-        comment="Body temperature in degrees Celsius (°C).",
-    )
-    spo2 = Column(Integer, nullable=False, comment="Peripheral oxygen saturation (%).")
-    respiratory_rate = Column(
-        Integer,
-        nullable=False,
-        comment="Respiratory rate in breaths per minute.",
-    )
-    notes = Column(
-        String(255),
-        nullable=False,
-        comment="Triage note explicitly marked [SYNTHETIC DEMO RECORD].",
-    )
-    is_synthetic = Column(
-        Boolean,
-        nullable=False,
-        default=True,
-        comment="Flag confirming vitals are synthetic demo data.",
-    )
-    data_source = Column(
-        String(64),
-        nullable=False,
-        index=True,
-        comment="Dataset origin marker for safe demo-only isolation.",
-    )
-
-    visit = relationship("OpdVisit", back_populates="vitals")
-    patient = relationship("Patient")
 
 
 class Diagnosis(Base):
@@ -934,6 +914,17 @@ class Prescription(Base):
     medication_name = Column(String(150), nullable=False, comment="Prescribed medication name.")
     dosage = Column(String(60), nullable=False, comment="Dose strength (e.g., 500 mg).")
     frequency = Column(String(60), nullable=False, comment="Dosing schedule (e.g., BID, Once daily).")
+    route = Column(
+        String(40),
+        nullable=False,
+        default="Oral",
+        comment="Route of administration (e.g., Oral, Topical, Inhaled, IV, Drops).",
+    )
+    timing = Column(
+        String(80),
+        nullable=True,
+        comment="Administration timing (e.g., After meals, Before breakfast, At bedtime).",
+    )
     duration_days = Column(Integer, nullable=False, comment="Prescribed course length in days.")
     instructions = Column(
         Text,
@@ -1189,7 +1180,6 @@ DELETE_ORDER: Tuple[Type[Base], ...] = (
     LabOrder,
     Prescription,
     Diagnosis,
-    VisitVital,
     OpdVisit,
     Appointment,
     AppointmentSlot,
@@ -1212,7 +1202,6 @@ MODEL_ORDER: Tuple[Type[Base], ...] = (
     AppointmentSlot,
     Appointment,
     OpdVisit,
-    VisitVital,
     Diagnosis,
     Prescription,
     LabOrder,

@@ -8,6 +8,7 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,6 @@ from hospital_data.models import (
     PatientMedicalHistory,
     Prescription,
     SymptomDepartmentMapping,
-    VisitVital,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,7 +86,6 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
     slots = _fetch_demo_rows(session, AppointmentSlot, marker)
     appointments = _fetch_demo_rows(session, Appointment, marker)
     visits = _fetch_demo_rows(session, OpdVisit, marker)
-    vitals = _fetch_demo_rows(session, VisitVital, marker)
     diagnoses = _fetch_demo_rows(session, Diagnosis, marker)
     prescriptions = _fetch_demo_rows(session, Prescription, marker)
     lab_orders = _fetch_demo_rows(session, LabOrder, marker)
@@ -110,7 +109,7 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
             name="1. Non-empty demo tables",
             passed=len(empty_tables) == 0,
             details=(
-                "All 13 tables populated."
+                f"All {len(table_counts)} tables populated."
                 if not empty_tables
                 else f"Empty demo tables: {', '.join(empty_tables)}"
             ),
@@ -151,9 +150,6 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
             or v.department_id not in dept_by_id
         ):
             fk_errors.append(f"Visit {v.visit_code} -> missing FK parent")
-    for vt in vitals:
-        if vt.visit_id not in visit_by_id or vt.patient_id not in pat_by_id:
-            fk_errors.append(f"Vital {vt.vital_code} -> missing visit/patient")
     for dg in diagnoses:
         if (
             dg.visit_id not in visit_by_id
@@ -281,85 +277,129 @@ def validate_demo_data(session: Session, config: GeneratorConfig) -> ValidationR
         )
     )
 
-    # 7. Exact 1-to-1 between completed appointments and opd_visits
+    # 7. Exact 1-to-1 between completed/active appointments and opd_visits
     completed_appts = {ap.id: ap for ap in appointments if ap.booking_status == "completed"}
+    pending_appts = {
+        ap.id: ap
+        for ap in appointments
+        if ap.booking_status in ("checked_in", "confirmed", "pending_confirmation")
+    }
+    completed_visits = [v for v in visits if v.visit_status == "completed"]
+    pending_visits = [v for v in visits if v.visit_status in ("pending", "checked_in")]
+    completed_visit_appt_ids = {v.appointment_id for v in completed_visits}
+    pending_visit_appt_ids = {v.appointment_id for v in pending_visits}
     visit_appt_ids = {v.appointment_id for v in visits}
-    missing_visits = set(completed_appts.keys()) - visit_appt_ids
-    extra_visits = visit_appt_ids - set(completed_appts.keys())
+
+    missing_completed_visits = set(completed_appts.keys()) - completed_visit_appt_ids
+    extra_completed_visits = completed_visit_appt_ids - set(completed_appts.keys())
+    missing_pending_visits = set(pending_appts.keys()) - pending_visit_appt_ids
+    invalid_cancelled_completed = [
+        v.visit_code
+        for v in completed_visits
+        if appt_by_id.get(v.appointment_id) and appt_by_id[v.appointment_id].booking_status in ("cancelled", "no_show")
+    ]
     checks.append(
         ValidationCheckResult(
-            name="7. Completed appointments 1-to-1 with OPD visits",
-            passed=len(missing_visits) == 0 and len(extra_visits) == 0 and len(visits) == len(completed_appts),
+            name="7. Completed & pending appointments linked to OPD visits",
+            passed=(
+                not missing_completed_visits
+                and not extra_completed_visits
+                and not missing_pending_visits
+                and not invalid_cancelled_completed
+            ),
             details=(
-                f"Matched {len(visits)} completed appointments with {len(visits)} OPD visits; 0 visits for cancelled/no-show/pending."
-                if not missing_visits and not extra_visits and len(visits) == len(completed_appts)
-                else f"Missing visits: {len(missing_visits)}, Invalid visits: {len(extra_visits)}"
+                f"Matched {len(completed_visits)} completed + {len(pending_visits)} pending/checked-in OPD visits; "
+                "0 completed visits for cancelled/no-show/pending appointments."
+                if (
+                    not missing_completed_visits
+                    and not extra_completed_visits
+                    and not missing_pending_visits
+                    and not invalid_cancelled_completed
+                )
+                else (
+                    f"Missing completed={len(missing_completed_visits)}, extra completed={len(extra_completed_visits)}, "
+                    f"missing pending={len(missing_pending_visits)}, invalid={len(invalid_cancelled_completed)}"
+                )
             ),
         )
     )
 
-    # 8. Zero future appointments with completed status or opd_visit
+    # 8. Zero future appointments with completed status or completed opd_visit
     future_completed = [
         ap.appointment_code
         for ap in appointments
-        if ap.appointment_date > ref_date and (ap.booking_status == "completed" or ap.id in visit_appt_ids)
+        if ap.appointment_date > ref_date
+        and (ap.booking_status == "completed" or ap.id in completed_visit_appt_ids)
     ]
     checks.append(
         ValidationCheckResult(
             name="8. No future completed appointments/visits",
             passed=len(future_completed) == 0,
             details=(
-                "All future appointments remain uncompleted with zero OPD visits."
+                "All future appointments remain uncompleted with zero completed OPD visits."
                 if not future_completed
                 else f"{len(future_completed)} future appointments improperly marked completed"
             ),
         )
     )
 
-    # 9. Visit timing consistency
+    # 9. Visit timing consistency (completed visits have full timings; pending visits have null consult timings)
     timing_errors = [
         v.visit_code
-        for v in visits
+        for v in completed_visits
         if (
-            v.consultation_start_time < v.check_in_time
+            v.check_in_time is None
+            or v.consultation_start_time is None
+            or v.consultation_end_time is None
+            or v.waiting_time_minutes is None
+            or v.appointment_delay_minutes is None
+            or v.consultation_duration_minutes is None
+            or v.consultation_start_time < v.check_in_time
             or v.consultation_end_time <= v.consultation_start_time
             or v.waiting_time_minutes < 0
             or v.appointment_delay_minutes < 0
             or v.consultation_duration_minutes <= 0
         )
+    ] + [
+        v.visit_code
+        for v in pending_visits
+        if v.consultation_start_time is not None or v.consultation_end_time is not None
     ]
     checks.append(
         ValidationCheckResult(
             name="9. OPD visit timing consistency",
             passed=len(timing_errors) == 0,
             details=(
-                "Check-in, consultation start/end, waiting time, and delays are consistent."
+                "Check-in, consultation start/end, waiting time, and pending null timings are consistent."
                 if not timing_errors
                 else f"{len(timing_errors)} visits failed timing checks"
             ),
         )
     )
 
-    # 10. Every opd_visit has exactly 1 visit_vitals row with systolic > diastolic and synthetic note
-    vitals_by_visit = {vt.visit_id: vt for vt in vitals}
-    vital_errors = [
-        v.visit_code
-        for v in visits
+    # 10. Completed OPD visits have consultation notes/vitals summary and linked test revenue matches lab_orders
+    tests_sum_by_visit: dict[int, Decimal] = defaultdict(lambda: Decimal("0.00"))
+    for lo in lab_orders:
+        tests_sum_by_visit[lo.visit_id] += Decimal(lo.test_fee_npr)
+    visit_doc_rev_errors: list[str] = []
+    for v in completed_visits:
+        expected_tests = tests_sum_by_visit[v.id]
+        expected_total = Decimal(v.consultation_fee_npr) + expected_tests
         if (
-            v.id not in vitals_by_visit
-            or vitals_by_visit[v.id].systolic_bp <= vitals_by_visit[v.id].diastolic_bp
-            or not vitals_by_visit[v.id].is_synthetic
-            or prefix not in vitals_by_visit[v.id].notes
-        )
-    ]
+            not (v.chief_complaint or "").strip()
+            or not (v.vitals_summary or "").strip()
+            or Decimal(v.recommended_tests_fee_npr or 0) != expected_tests
+            or Decimal(v.total_visit_revenue_npr or 0) != expected_total
+        ):
+            visit_doc_rev_errors.append(v.visit_code)
     checks.append(
         ValidationCheckResult(
-            name="10. Synthetic vitals completeness & validity",
-            passed=len(vital_errors) == 0 and len(vitals) == len(visits),
+            name="10. Doctor consultation fields & linked visit revenue",
+            passed=len(visit_doc_rev_errors) == 0,
             details=(
-                f"All {len(visits)} OPD visits have valid synthetic vital records."
-                if not vital_errors and len(vitals) == len(visits)
-                else f"{len(vital_errors)} visits missing or invalid vitals"
+                f"All {len(completed_visits)} completed OPD visits have clinical notes/vitals and exact linked test revenue."
+                if not visit_doc_rev_errors
+                else f"{len(visit_doc_rev_errors)} completed visits failed consultation/revenue checks"
             ),
         )
     )
@@ -556,12 +596,16 @@ def run_agent_demo_queries(session: Session, config: GeneratorConfig) -> dict[st
 
     today_revenue_npr = session.execute(
         select(func.coalesce(func.sum(OpdVisit.consultation_fee_npr), 0))
-        .where(OpdVisit.data_source == marker, OpdVisit.visit_date == ref_date)
+        .where(
+            OpdVisit.data_source == marker,
+            OpdVisit.visit_date == ref_date,
+            OpdVisit.visit_status == "completed",
+        )
     ).scalar_one()
 
     total_opd_revenue_npr = session.execute(
         select(func.coalesce(func.sum(OpdVisit.consultation_fee_npr), 0))
-        .where(OpdVisit.data_source == marker)
+        .where(OpdVisit.data_source == marker, OpdVisit.visit_status == "completed")
     ).scalar_one()
 
     dept_perf_rows = session.execute(
@@ -572,9 +616,45 @@ def run_agent_demo_queries(session: Session, config: GeneratorConfig) -> dict[st
             func.coalesce(func.avg(OpdVisit.waiting_time_minutes), 0),
         )
         .join(OpdVisit, OpdVisit.department_id == Department.id)
-        .where(OpdVisit.data_source == marker)
+        .where(OpdVisit.data_source == marker, OpdVisit.visit_status == "completed")
         .group_by(Department.name)
         .order_by(func.count(OpdVisit.id).desc())
+    ).all()
+
+    opd_status_rows = session.execute(
+        select(OpdVisit.visit_status, func.count(OpdVisit.id))
+        .where(OpdVisit.data_source == marker)
+        .group_by(OpdVisit.visit_status)
+    ).all()
+    opd_status_counts = {st: int(cnt) for st, cnt in opd_status_rows}
+
+    total_tests_revenue_npr = session.execute(
+        select(func.coalesce(func.sum(OpdVisit.recommended_tests_fee_npr), 0))
+        .where(OpdVisit.data_source == marker, OpdVisit.visit_status == "completed")
+    ).scalar_one()
+
+    top_diseases_rows = session.execute(
+        select(Diagnosis.diagnosis_name, func.count(Diagnosis.id))
+        .where(Diagnosis.data_source == marker)
+        .group_by(Diagnosis.diagnosis_name)
+        .order_by(func.count(Diagnosis.id).desc())
+        .limit(5)
+    ).all()
+
+    top_meds_rows = session.execute(
+        select(Prescription.medication_name, func.count(Prescription.id))
+        .where(Prescription.data_source == marker)
+        .group_by(Prescription.medication_name)
+        .order_by(func.count(Prescription.id).desc())
+        .limit(5)
+    ).all()
+
+    location_rows = session.execute(
+        select(Patient.municipality, func.count(Patient.id))
+        .where(Patient.data_source == marker)
+        .group_by(Patient.municipality)
+        .order_by(func.count(Patient.id).desc())
+        .limit(5)
     ).all()
 
     channel_rows = session.execute(
@@ -669,6 +749,24 @@ def run_agent_demo_queries(session: Session, config: GeneratorConfig) -> dict[st
                 }
                 for p_name, dept, chk in waiting_queue_rows
             ],
+            "patient_intelligence_summary": {
+                "opd_visits_by_status": opd_status_counts,
+                "completed_consultation_revenue_npr": float(total_opd_revenue_npr or 0),
+                "recommended_tests_revenue_npr": float(total_tests_revenue_npr or 0),
+                "total_realized_revenue_npr": float(total_opd_revenue_npr or 0)
+                + float(total_tests_revenue_npr or 0),
+                "top_diseases": [
+                    {"disease": d_name, "cases": int(cnt)} for d_name, cnt in top_diseases_rows
+                ],
+                "top_prescribed_medications": [
+                    {"medication": m_name, "prescriptions": int(cnt)}
+                    for m_name, cnt in top_meds_rows
+                ],
+                "top_patient_locations": [
+                    {"municipality": muni or "Unspecified", "patients": int(cnt)}
+                    for muni, cnt in location_rows
+                ],
+            },
         },
     }
 
