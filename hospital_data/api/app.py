@@ -14,6 +14,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Iterator, Literal, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -54,6 +55,8 @@ from hospital_data.api.schemas import (
     DoctorScheduleOut,
     DoctorSlotsResponse,
     DoctorSummaryOut,
+    DoctorTodayDashboardResponse,
+    DoctorTodayPatientOut,
     HealthCheckResponse,
     HealthPackageListResponse,
     HealthPackageOut,
@@ -214,15 +217,48 @@ def _get_db(request: Request) -> Iterator[Session]:
         session.close()
 
 
+def _current_hospital_now() -> datetime:
+    """Return current naive wall-clock datetime in the hospital's timezone."""
+    tz_name = os.getenv("HOSPITAL_TIMEZONE", "Asia/Kathmandu").strip() or "Asia/Kathmandu"
+    try:
+        return datetime.now(ZoneInfo(tz_name)).replace(tzinfo=None)
+    except ZoneInfoNotFoundError:
+        return datetime.now()
+
+
+def _not_past_slot_clause(now_dt: Optional[datetime] = None):
+    """SQLAlchemy filter excluding past dates and today's elapsed/current timings."""
+    ref = now_dt or _current_hospital_now()
+    return or_(
+        AppointmentSlot.slot_date > ref.date(),
+        and_(
+            AppointmentSlot.slot_date == ref.date(),
+            AppointmentSlot.start_time > ref.time(),
+        ),
+    )
+
+
+def _is_slot_in_past(slot: AppointmentSlot, now_dt: Optional[datetime] = None) -> bool:
+    """Return True if the slot's date is before today or its start_time has already passed today."""
+    ref = now_dt or _current_hospital_now()
+    if slot.slot_date < ref.date():
+        return True
+    if slot.slot_date == ref.date() and slot.start_time <= ref.time():
+        return True
+    return False
+
+
 def _departments_to_out(
     session: Session,
     depts: list[Department],
     ref_date: date,
     target_date: Optional[date] = None,
+    now_dt: Optional[datetime] = None,
 ) -> list[DepartmentOut]:
     """Serialize departments in batch with active doctor and bookable slot counts."""
     if not depts:
         return []
+    eff_now = now_dt or _current_hospital_now()
     dept_ids = [d.id for d in depts]
     doc_rows = session.execute(
         select(Doctor.department_id, func.count(Doctor.id))
@@ -247,6 +283,7 @@ def _departments_to_out(
             Doctor.is_active.is_(True),
             AppointmentSlot.status == "available",
             slot_date_filter,
+            _not_past_slot_clause(eff_now),
             ~AppointmentSlot.id.in_(booked_slot_ids_subq),
         )
         .group_by(AppointmentSlot.department_id)
@@ -563,7 +600,8 @@ def create_app(
         payload: TriageRequest,
         db: Session = Depends(_get_db),
     ) -> TriageResponse:
-        today = date.today()
+        now_dt = _current_hospital_now()
+        today = now_dt.date()
         target_date = payload.preferred_date
         booked_slot_ids_subq = select(Appointment.slot_id).where(
             Appointment.booking_status != "cancelled"
@@ -573,6 +611,7 @@ def create_app(
             if target_date
             else AppointmentSlot.slot_date >= today
         )
+        not_past_filter = _not_past_slot_clause(now_dt)
         avail_doc_dept_rows = db.execute(
             select(AppointmentSlot.doctor_id, AppointmentSlot.department_id)
             .join(Doctor, AppointmentSlot.doctor_id == Doctor.id)
@@ -582,6 +621,7 @@ def create_app(
                 Department.is_active.is_(True),
                 AppointmentSlot.status == "available",
                 slot_date_filter,
+                not_past_filter,
                 ~AppointmentSlot.id.in_(booked_slot_ids_subq),
             )
             .distinct()
@@ -603,6 +643,7 @@ def create_app(
                     AppointmentSlot.doctor_id.in_(doc_ids),
                     AppointmentSlot.status == "available",
                     slot_date_filter,
+                    not_past_filter,
                     ~AppointmentSlot.id.in_(booked_slot_ids_subq),
                 )
                 .order_by(AppointmentSlot.slot_date.asc(), AppointmentSlot.start_time.asc())
@@ -647,7 +688,7 @@ def create_app(
         )
         bookable_dept_by_id = {d.id: d for d in bookable_depts}
         available_departments_out = _departments_to_out(
-            db, bookable_depts, today, target_date=target_date
+            db, bookable_depts, today, target_date=target_date, now_dt=now_dt
         )
         dept_out_by_id = {d.id: d for d in available_departments_out}
 
@@ -931,7 +972,8 @@ def create_app(
         offset: int = Query(default=0, ge=0),
         db: Session = Depends(_get_db),
     ) -> DepartmentListResponse:
-        today = date.today()
+        now_dt = _current_hospital_now()
+        today = now_dt.date()
         stmt = select(Department)
         if active_only:
             stmt = stmt.where(Department.is_active.is_(True))
@@ -943,7 +985,7 @@ def create_app(
         )
         return DepartmentListResponse(
             total=int(total),
-            items=_departments_to_out(db, rows, today),
+            items=_departments_to_out(db, rows, today, now_dt=now_dt),
         )
 
     @fastapi_app.get(
@@ -977,10 +1019,14 @@ def create_app(
         if dept is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Department not found.")
 
-        today = date.today()
-        eff_from = date_from or (None if slot_date else today)
+        now_dt = _current_hospital_now()
+        today = now_dt.date()
+        eff_from = max(date_from, today) if date_from else (None if slot_date else today)
 
-        base_filters = [AppointmentSlot.department_id == department_id]
+        base_filters = [
+            AppointmentSlot.department_id == department_id,
+            _not_past_slot_clause(now_dt),
+        ]
         if slot_date:
             base_filters.append(AppointmentSlot.slot_date == slot_date)
         else:
@@ -1153,37 +1199,28 @@ def create_app(
             items=[_doctor_to_summary(doc, dept_name) for doc, dept_name in rows],
         )
 
-    @fastapi_app.get(
-        "/api/v1/doctors/{doctor_id}",
-        response_model=DoctorDetailOut,
-        tags=["2. Departments & Slots"],
-    )
-    def get_doctor_detail(
-        doctor_id: int,
-        db: Session = Depends(_get_db),
+    def _build_doctor_detail_out(
+        db: Session,
+        doc: Doctor,
+        dept_name: str,
+        now_dt: datetime,
     ) -> DoctorDetailOut:
-        row = db.execute(
-            select(Doctor, Department.name)
-            .join(Department, Doctor.department_id == Department.id)
-            .where(Doctor.id == doctor_id)
-        ).first()
-        if row is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Doctor not found.")
-        doc, dept_name = row
         schedules = list(
             db.execute(
                 select(DoctorSchedule)
-                .where(DoctorSchedule.doctor_id == doctor_id)
+                .where(DoctorSchedule.doctor_id == doc.id)
                 .order_by(DoctorSchedule.day_of_week.asc(), DoctorSchedule.opd_start_time.asc())
             )
             .scalars()
             .all()
         )
-        today = date.today()
         slot_counts = dict(
             db.execute(
                 select(AppointmentSlot.status, func.count(AppointmentSlot.id))
-                .where(AppointmentSlot.doctor_id == doctor_id, AppointmentSlot.slot_date >= today)
+                .where(
+                    AppointmentSlot.doctor_id == doc.id,
+                    _not_past_slot_clause(now_dt),
+                )
                 .group_by(AppointmentSlot.status)
             ).all()
         )
@@ -1211,6 +1248,25 @@ def create_app(
         )
 
     @fastapi_app.get(
+        "/api/v1/doctors/{doctor_id}",
+        response_model=DoctorDetailOut,
+        tags=["2. Departments & Slots"],
+    )
+    def get_doctor_detail(
+        doctor_id: int,
+        db: Session = Depends(_get_db),
+    ) -> DoctorDetailOut:
+        row = db.execute(
+            select(Doctor, Department.name)
+            .join(Department, Doctor.department_id == Department.id)
+            .where(Doctor.id == doctor_id)
+        ).first()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Doctor not found.")
+        doc, dept_name = row
+        return _build_doctor_detail_out(db, doc, dept_name, _current_hospital_now())
+
+    @fastapi_app.get(
         "/api/v1/doctors/{doctor_id}/slots",
         response_model=DoctorSlotsResponse,
         tags=["2. Departments & Slots"],
@@ -1235,10 +1291,14 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Doctor not found.")
         doc, dept_name = row
 
-        today = date.today()
-        eff_from = date_from or (None if slot_date else today)
+        now_dt = _current_hospital_now()
+        today = now_dt.date()
+        eff_from = max(date_from, today) if date_from else (None if slot_date else today)
 
-        base_filters = [AppointmentSlot.doctor_id == doctor_id]
+        base_filters = [
+            AppointmentSlot.doctor_id == doctor_id,
+            _not_past_slot_clause(now_dt),
+        ]
         if slot_date:
             base_filters.append(AppointmentSlot.slot_date == slot_date)
         else:
@@ -1642,7 +1702,8 @@ def create_app(
             .scalars()
             .all()
         )
-        today = date.today()
+        now_dt = _current_hospital_now()
+        today = now_dt.date()
         use_row_lock = bool(lock_slot and db.bind is not None and db.bind.dialect.name != "sqlite")
 
         # Branch A: Explicit slot_id provided (backward-compatible explicit booking)
@@ -1692,7 +1753,7 @@ def create_app(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Selected slot date does not match requested appointment_date.",
                 )
-            if slot.slot_date < today:
+            if _is_slot_in_past(slot, now_dt):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Cannot book an appointment in a past time slot.",
@@ -1803,7 +1864,7 @@ def create_app(
             min_date_stmt = select(func.min(AppointmentSlot.slot_date)).where(
                 AppointmentSlot.doctor_id.in_(candidate_doc_ids),
                 AppointmentSlot.status == "available",
-                AppointmentSlot.slot_date >= today,
+                _not_past_slot_clause(now_dt),
                 ~AppointmentSlot.id.in_(booked_slot_ids_subq),
             )
             if payload.preferred_time is not None:
@@ -1823,6 +1884,7 @@ def create_app(
                 AppointmentSlot.doctor_id.in_(candidate_doc_ids),
                 AppointmentSlot.slot_date == target_date,
                 AppointmentSlot.status == "available",
+                _not_past_slot_clause(now_dt),
                 ~AppointmentSlot.id.in_(booked_slot_ids_subq),
             )
             .order_by(AppointmentSlot.start_time.asc(), AppointmentSlot.id.asc())
@@ -4149,6 +4211,137 @@ def create_app(
         return UserListResponse(
             total=int(total),
             items=[_user_to_out(db, u) for u in users],
+        )
+
+    @fastapi_app.get(
+        "/api/v1/doctors/by-username/{username}/today",
+        response_model=DoctorTodayDashboardResponse,
+        tags=["6. Doctor Consultation & Prescriptions"],
+        description=(
+            "Given a doctor user's username, return the doctor's profile, today's slots, "
+            "and how many patients remain to be attended today along with their queue details."
+        ),
+    )
+    def get_doctor_today_by_username(
+        username: str,
+        target_date: Optional[date] = Query(default=None),
+        include_past_slots: bool = Query(default=False),
+        db: Session = Depends(_get_db),
+    ) -> DoctorTodayDashboardResponse:
+        cleaned_username = username.strip().lower()
+        user = db.execute(
+            select(UserAccount).where(func.lower(UserAccount.username) == cleaned_username)
+        ).scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User '{username}' not found.",
+            )
+        if user.user_type != "doctor" or user.doctor_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"User '{user.username}' is not linked to a doctor account.",
+            )
+
+        doc_row = db.execute(
+            select(Doctor, Department.name)
+            .join(Department, Doctor.department_id == Department.id)
+            .where(Doctor.id == user.doctor_id)
+        ).first()
+        if doc_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Linked doctor record not found.",
+            )
+        doc, dept_name = doc_row
+
+        now_dt = _current_hospital_now()
+        eff_date = target_date or now_dt.date()
+
+        slot_filters = [
+            AppointmentSlot.doctor_id == doc.id,
+            AppointmentSlot.slot_date == eff_date,
+        ]
+        if not include_past_slots:
+            slot_filters.append(_not_past_slot_clause(now_dt))
+
+        today_slot_rows = list(
+            db.execute(
+                select(AppointmentSlot)
+                .where(*slot_filters)
+                .order_by(AppointmentSlot.start_time.asc(), AppointmentSlot.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        slot_counts_map: dict[str, int] = defaultdict(int)
+        for sl in today_slot_rows:
+            slot_counts_map[sl.status] += 1
+        today_slots_summary = SlotAvailabilitySummary(
+            total_slots=len(today_slot_rows),
+            available_slots=slot_counts_map.get("available", 0),
+            booked_slots=slot_counts_map.get("booked", 0),
+            unavailable_slots=slot_counts_map.get("unavailable", 0),
+        )
+
+        appt_rows = db.execute(
+            select(Appointment, Patient, OpdVisit)
+            .join(Patient, Appointment.patient_id == Patient.id)
+            .outerjoin(OpdVisit, OpdVisit.appointment_id == Appointment.id)
+            .where(
+                Appointment.doctor_id == doc.id,
+                Appointment.appointment_date == eff_date,
+                Appointment.booking_status != "cancelled",
+            )
+            .order_by(Appointment.appointment_time.asc(), Appointment.id.asc())
+        ).all()
+
+        completed_today = 0
+        checked_in_today = 0
+        pending_today = 0
+        patients_to_attend: list[DoctorTodayPatientOut] = []
+
+        for appt, pat, visit in appt_rows:
+            v_status = visit.visit_status if visit is not None else None
+            b_status = appt.booking_status
+            if v_status == "completed" or b_status == "completed":
+                completed_today += 1
+                continue
+            if v_status == "no_show" or b_status == "no_show":
+                continue
+
+            if v_status == "checked_in" or b_status == "checked_in":
+                checked_in_today += 1
+            else:
+                pending_today += 1
+
+            patients_to_attend.append(
+                DoctorTodayPatientOut(
+                    appointment_code=appt.appointment_code,
+                    visit_code=visit.visit_code if visit is not None else None,
+                    appointment_time=appt.appointment_time,
+                    booking_status=b_status,
+                    visit_status=v_status,
+                    patient_id=pat.id,
+                    patient_code=pat.patient_code,
+                    patient_name=pat.full_name,
+                    patient_registration_type=pat.registration_type,
+                    reason_for_visit=appt.reason_for_visit,
+                )
+            )
+
+        return DoctorTodayDashboardResponse(
+            date=eff_date,
+            user=_user_to_out(db, user),
+            profile=_build_doctor_detail_out(db, doc, dept_name, now_dt),
+            total_patients_to_attend=len(patients_to_attend),
+            total_scheduled_patients_today=len(appt_rows),
+            pending_patients_today=pending_today,
+            checked_in_patients_today=checked_in_today,
+            completed_patients_today=completed_today,
+            patients_to_attend=patients_to_attend,
+            today_slots_summary=today_slots_summary,
+            today_slots=[_slot_to_out(sl, doc.full_name, dept_name) for sl in today_slot_rows],
         )
 
     return fastapi_app

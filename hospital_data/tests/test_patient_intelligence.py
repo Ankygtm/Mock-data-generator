@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+import importlib
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect, select
 from sqlalchemy.orm import sessionmaker
@@ -104,7 +106,16 @@ def test_mock_generation_13_tables_prescriptions_and_linked_revenue(tmp_path: Pa
         assert all(rx.route and rx.timing for rx in sample_rx)
 
 
-def test_full_continuous_clinical_storyline_and_stakeholder_analytics(tmp_path: Path) -> None:
+def test_full_continuous_clinical_storyline_and_stakeholder_analytics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_module = importlib.import_module("hospital_data.api.app")
+    today = date.today()
+    monkeypatch.setattr(
+        app_module,
+        "_current_hospital_now",
+        lambda: datetime.combine(today, time(8, 0)),
+    )
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},

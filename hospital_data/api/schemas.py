@@ -948,3 +948,30 @@ class OpdVisitListResponse(BaseModel):
     total: int
     items: list[OpdVisitDetailOut] = Field(default_factory=list)
 
+
+class DoctorTodayPatientOut(BaseModel):
+    appointment_code: str
+    visit_code: Optional[str] = None
+    appointment_time: time
+    booking_status: str
+    visit_status: Optional[str] = None
+    patient_id: int
+    patient_code: str
+    patient_name: str
+    patient_registration_type: str
+    reason_for_visit: str
+
+
+class DoctorTodayDashboardResponse(BaseModel):
+    date: date
+    user: UserOut
+    profile: DoctorDetailOut
+    total_patients_to_attend: int
+    total_scheduled_patients_today: int
+    pending_patients_today: int
+    checked_in_patients_today: int
+    completed_patients_today: int
+    patients_to_attend: list[DoctorTodayPatientOut] = Field(default_factory=list)
+    today_slots_summary: SlotAvailabilitySummary
+    today_slots: list[SlotOut] = Field(default_factory=list)
+

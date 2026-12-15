@@ -530,7 +530,8 @@ def test_steps_1_2_3_triage_and_slots(api_client: TestClient) -> None:
         params={"status_filter": "all", "date_from": (date.today() - timedelta(days=2)).isoformat()},
     )
     assert slots_doc_with_past.status_code == 200
-    assert slots_doc_with_past.json()["summary"]["booked_slots"] == 1
+    assert slots_doc_with_past.json()["summary"]["booked_slots"] == 0
+    assert slots_doc_with_past.json()["summary"]["available_slots"] == 2
 
     slots_dept = api_client.get(f"/api/v1/departments/{dept_id}/slots")
     assert slots_dept.status_code == 200
@@ -2263,3 +2264,209 @@ def test_get_appointment_details_by_code_or_patient_code(api_client: TestClient)
         ).status_code
         == 404
     )
+
+
+def test_cannot_view_or_book_past_slots_or_earlier_today_timings(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Users must not see or book yesterday's slots or today's earlier/current timing slots."""
+    import importlib
+
+    app_module = importlib.import_module("hospital_data.api.app")
+
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    frozen_now = datetime.combine(today, time(11, 15))
+    monkeypatch.setattr(app_module, "_current_hospital_now", lambda: frozen_now)
+
+    SessionLocal = api_client.app.state.session_factory
+    with SessionLocal() as db:
+        dept = db.query(Department).filter(Department.name == "Neurology").one()
+        doc = db.query(Doctor).filter(Doctor.department_id == dept.id).first()
+        sched = db.query(DoctorSchedule).filter(DoctorSchedule.doctor_id == doc.id).first()
+
+        new_slots = [
+            AppointmentSlot(
+                slot_code="SLT-PAST-DAY",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=yesterday,
+                start_time=time(16, 0),
+                end_time=time(16, 30),
+                session_type="evening",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+            AppointmentSlot(
+                slot_code="SLT-TODAY-0900",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=today,
+                start_time=time(9, 0),
+                end_time=time(9, 30),
+                session_type="morning",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+            AppointmentSlot(
+                slot_code="SLT-TODAY-1100",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=today,
+                start_time=time(11, 0),
+                end_time=time(11, 30),
+                session_type="morning",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+            AppointmentSlot(
+                slot_code="SLT-TODAY-1115",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=today,
+                start_time=time(11, 15),
+                end_time=time(11, 45),
+                session_type="morning",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+            AppointmentSlot(
+                slot_code="SLT-TODAY-1400",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=today,
+                start_time=time(14, 0),
+                end_time=time(14, 30),
+                session_type="afternoon",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+            AppointmentSlot(
+                slot_code="SLT-TODAY-1500",
+                schedule_id=sched.id,
+                doctor_id=doc.id,
+                department_id=dept.id,
+                slot_date=today,
+                start_time=time(15, 0),
+                end_time=time(15, 30),
+                session_type="afternoon",
+                slot_duration_minutes=30,
+                status="available",
+                data_source="TEST_DEMO",
+            ),
+        ]
+        db.add_all(new_slots)
+        db.commit()
+        slot_ids = {s.slot_code: s.id for s in new_slots}
+        dept_id = dept.id
+        doc_id = doc.id
+
+    # 1. Viewing today's slots on department & doctor endpoints excludes 09:00, 11:00, and 11:15
+    dept_today = api_client.get(
+        f"/api/v1/departments/{dept_id}/slots", params={"slot_date": today.isoformat()}
+    )
+    assert dept_today.status_code == 200
+    assert [s["start_time"][:5] for s in dept_today.json()["slots"]] == ["14:00", "15:00"]
+
+    doc_today = api_client.get(
+        f"/api/v1/doctors/{doc_id}/slots",
+        params={"slot_date": today.isoformat(), "status_filter": "all"},
+    )
+    assert doc_today.status_code == 200
+    assert [s["start_time"][:5] for s in doc_today.json()["slots"]] == ["14:00", "15:00"]
+
+    # 2. Requesting yesterday or date_from=yesterday never exposes past slots
+    dept_yest = api_client.get(
+        f"/api/v1/departments/{dept_id}/slots",
+        params={"slot_date": yesterday.isoformat(), "status_filter": "all"},
+    )
+    assert dept_yest.status_code == 200
+    assert dept_yest.json()["slots"] == []
+
+    doc_range = api_client.get(
+        f"/api/v1/doctors/{doc_id}/slots",
+        params={"date_from": yesterday.isoformat(), "status_filter": "all"},
+    )
+    assert doc_range.status_code == 200
+    returned_codes = {s["slot_code"] for s in doc_range.json()["slots"]}
+    for past_code in ("SLT-PAST-DAY", "SLT-TODAY-0900", "SLT-TODAY-1100", "SLT-TODAY-1115"):
+        assert past_code not in returned_codes
+
+    # 3. Triage on today recommends 14:00 as earliest slot, never 09:00/11:00
+    triage_res = api_client.post(
+        "/api/v1/triage/recommend",
+        json={"symptoms": "migraine headache", "preferred_date": today.isoformat()},
+    )
+    assert triage_res.status_code == 200
+    neuro_docs = triage_res.json()["recommended_doctors"]
+    assert neuro_docs
+    assert neuro_docs[0]["next_available_slot"]["start_time"][:5] == "14:00"
+
+    # 4. Preview & booking reject yesterday's slot and today's 11:00 / 11:15 slots with 400
+    for bad_code in ("SLT-PAST-DAY", "SLT-TODAY-0900", "SLT-TODAY-1100", "SLT-TODAY-1115"):
+        prev_bad = api_client.post(
+            "/api/v1/appointments/preview",
+            json={
+                "patient_id": 1,
+                "slot_id": slot_ids[bad_code],
+                "reason_for_visit": "Headache",
+                "booking_channel": "website",
+            },
+        )
+        assert prev_bad.status_code == 400
+        book_bad = api_client.post(
+            "/api/v1/appointments",
+            json={
+                "patient_id": 1,
+                "slot_id": slot_ids[bad_code],
+                "reason_for_visit": "Headache",
+                "booking_channel": "website",
+                "confirmed": True,
+            },
+        )
+        assert book_bad.status_code == 400
+
+    # 5. Auto-select for today skips past timings and assigns 14:00; explicit 15:00 succeeds; reschedule to 11:00 fails
+    auto_today = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": 1,
+            "department_id": dept_id,
+            "doctor_id": doc_id,
+            "appointment_date": today.isoformat(),
+            "reason_for_visit": "Migraine review",
+            "booking_channel": "website",
+            "confirmed": True,
+        },
+    )
+    assert auto_today.status_code == 201, auto_today.text
+    assert auto_today.json()["appointment_time"][:5] == "14:00"
+
+    explicit_1500 = api_client.post(
+        "/api/v1/appointments",
+        json={
+            "patient_id": 1,
+            "slot_id": slot_ids["SLT-TODAY-1500"],
+            "reason_for_visit": "Follow-up migraine",
+            "booking_channel": "website",
+            "confirmed": True,
+        },
+    )
+    assert explicit_1500.status_code == 201, explicit_1500.text
+    appt_code_1500 = explicit_1500.json()["appointment_code"]
+
+    resched_past = api_client.patch(
+        f"/api/v1/appointments/{appt_code_1500}",
+        json={"slot_id": slot_ids["SLT-TODAY-1100"]},
+    )
+    assert resched_past.status_code == 400
