@@ -1159,6 +1159,33 @@ def test_patient_lookup_requires_phone_and_dob(api_client: TestClient) -> None:
         assert var_res.json()["exists"] is True
         assert var_res.json()["patient"]["full_name"] == "Aarav Shrestha"
 
+    # Empty or blank input -> 422
+    assert api_client.post("/api/v1/patients/lookup", json={}).status_code == 422
+    assert (
+        api_client.post("/api/v1/patients/lookup", json={"patient_code": "   "}).status_code
+        == 422
+    )
+
+    # Lookup by patient_code (exact & case-insensitive) -> exists=True
+    for pcode in ("PAT-0001", "pat-0001"):
+        code_res = api_client.post(
+            "/api/v1/patients/lookup",
+            json={"patient_code": pcode},
+        )
+        assert code_res.status_code == 200
+        assert code_res.json()["exists"] is True
+        assert code_res.json()["patient"]["full_name"] == "Aarav Shrestha"
+        assert "Penicillin" in code_res.json()["allergy_summary"]
+
+    # Unknown patient_code -> exists=False
+    unknown_code = api_client.post(
+        "/api/v1/patients/lookup",
+        json={"patient_code": "PAT-9999"},
+    )
+    assert unknown_code.status_code == 200
+    assert unknown_code.json()["exists"] is False
+    assert unknown_code.json()["next_action"] == "register_new_patient"
+
 
 def test_triage_only_recommends_doctors_and_departments_with_available_slots(tmp_path: Path) -> None:
     engine = create_engine(

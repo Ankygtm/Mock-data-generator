@@ -4,11 +4,9 @@ import { AuthProvider } from "./features/auth/AuthContext";
 import { LoginPage } from "./features/auth/LoginPage";
 import { ProtectedRoute } from "./features/auth/ProtectedRoute";
 import { PortalLayout } from "./features/portal/PortalLayout";
-import { DoctorAiAssistantPage } from "./features/portal/doctor/DoctorAiAssistantPage";
 import { DoctorOpdVisitsPage } from "./features/portal/doctor/DoctorOpdVisitsPage";
 import { DoctorOverviewPage } from "./features/portal/doctor/DoctorOverviewPage";
 import { DoctorPatientLookupPage } from "./features/portal/doctor/DoctorPatientLookupPage";
-import { StakeholderAiAssistantPage } from "./features/portal/stakeholder/StakeholderAiAssistantPage";
 import { StakeholderOpdVisitsPage } from "./features/portal/stakeholder/StakeholderOpdVisitsPage";
 import { StakeholderOverviewPage } from "./features/portal/stakeholder/StakeholderOverviewPage";
 import { HomePage } from "./features/public/HomePage";
@@ -50,7 +48,8 @@ export function App() {
               <Route index element={<Navigate to="overview" replace />} />
               <Route path="overview" element={<StakeholderOverviewPage />} />
               <Route path="opd-visits" element={<StakeholderOpdVisitsPage />} />
-              <Route path="ai-assistant" element={<StakeholderAiAssistantPage />} />
+              {/* Rendered persistently inside PortalLayout so tab switching never reloads the iframe */}
+              <Route path="ai-assistant" element={null} />
             </Route>
 
             {/* Doctor Portal */}
@@ -66,7 +65,8 @@ export function App() {
               <Route path="overview" element={<DoctorOverviewPage />} />
               <Route path="opd-visits" element={<DoctorOpdVisitsPage />} />
               <Route path="patients" element={<DoctorPatientLookupPage />} />
-              <Route path="ai-assistant" element={<DoctorAiAssistantPage />} />
+              {/* Rendered persistently inside PortalLayout so tab switching never reloads the iframe */}
+              <Route path="ai-assistant" element={null} />
             </Route>
 
             <Route path="*" element={<Navigate to="/" replace />} />

@@ -12,6 +12,7 @@ const AGENT_PARAM_NAME =
 export function FloatingChatbotWidget() {
   const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
   const [savedUrl, setSavedUrl] = useState<string>(() => {
     const stored = localStorage.getItem(STORAGE_PUBLIC_BOT_KEY);
     return (stored ?? ENV_PUBLIC_BOT_URL).trim();
@@ -19,14 +20,18 @@ export function FloatingChatbotWidget() {
   const [draftUrl, setDraftUrl] = useState(savedUrl);
   const [urlError, setUrlError] = useState<string | null>(null);
 
+  const userName = user?.name ?? "";
+  const userUsername = user?.username ?? "";
+  const userEmail = user?.email ?? "";
+
   const userPayload = useMemo(
     () =>
       buildUserContextPayload({
-        name: user?.name ?? "",
-        username: user?.username ?? "",
-        email: user?.email ?? "",
+        name: userName,
+        username: userUsername,
+        email: userEmail,
       }),
-    [user]
+    [userName, userUsername, userEmail]
   );
 
   const iframeResult = useMemo<{ url: string | null; error: string | null }>(() => {
@@ -62,13 +67,30 @@ export function FloatingChatbotWidget() {
     }
   };
 
+  const handleToggle = () => {
+    setIsOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setHasOpened(true);
+      }
+      return next;
+    });
+  };
+
+  const shouldMountFrame = hasOpened || isOpen || Boolean(iframeResult.url);
+
   return (
     <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end gap-3">
-      {isOpen ? (
+      {shouldMountFrame ? (
         <div
           role="dialog"
           aria-label="Nepal Mediciti Chatbot"
-          className="flex h-[720px] max-h-[calc(100vh-5.5rem)] w-[400px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+          aria-hidden={!isOpen}
+          className={
+            isOpen
+              ? "flex h-[720px] max-h-[calc(100vh-5.5rem)] w-[400px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+              : "hidden"
+          }
         >
           {iframeResult.url ? (
             <iframe
@@ -121,7 +143,7 @@ export function FloatingChatbotWidget() {
 
       <button
         type="button"
-        onClick={() => setIsOpen((prev) => !prev)}
+        onClick={handleToggle}
         aria-expanded={isOpen}
         aria-label={isOpen ? "Close Mediciti Chatbot" : "Open Mediciti Chatbot"}
         className="inline-flex items-center gap-2 rounded-full bg-brand-600 px-4 py-3 text-sm font-semibold text-white shadow-lg transition hover:bg-brand-700 focus:outline-none focus:ring-2 focus:ring-brand-600 focus:ring-offset-2"

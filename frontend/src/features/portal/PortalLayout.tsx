@@ -1,4 +1,5 @@
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import {
   Bot,
   Building2,
@@ -10,9 +11,21 @@ import {
 } from "lucide-react";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useAuth } from "../auth/AuthContext";
+import { DoctorAiAssistantPage } from "./doctor/DoctorAiAssistantPage";
+import { StakeholderAiAssistantPage } from "./stakeholder/StakeholderAiAssistantPage";
 
 export function PortalLayout() {
   const { user, logout } = useAuth();
+  const location = useLocation();
+  const isAiAssistantRoute = location.pathname.endsWith("/ai-assistant");
+  const [hasMountedAssistant, setHasMountedAssistant] = useState(isAiAssistantRoute);
+
+  useEffect(() => {
+    if (isAiAssistantRoute && !hasMountedAssistant) {
+      setHasMountedAssistant(true);
+    }
+  }, [isAiAssistantRoute, hasMountedAssistant]);
+
   if (!user) return null;
 
   const isStakeholder = user.user_type === "stakeholder";
@@ -125,7 +138,17 @@ export function PortalLayout() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <main className="flex-1 p-4 sm:p-6">
-          <Outlet />
+          <div className={isAiAssistantRoute ? "hidden" : "block"}>
+            <Outlet />
+          </div>
+          {hasMountedAssistant ? (
+            <div
+              className={isAiAssistantRoute ? "block" : "hidden"}
+              aria-hidden={!isAiAssistantRoute}
+            >
+              {isStakeholder ? <StakeholderAiAssistantPage /> : <DoctorAiAssistantPage />}
+            </div>
+          ) : null}
         </main>
       </div>
     </div>

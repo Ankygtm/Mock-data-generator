@@ -1351,7 +1351,7 @@ def create_app(
         response_model=PatientLookupResponse,
         tags=["3. Patients & Medical History"],
         description=(
-            "Look up an existing patient by phone_number and date_of_birth. "
+            "Look up an existing patient by patient_code OR by (phone_number and date_of_birth). "
             "When exists=false (next_action='register_new_patient'), the caller/agent MUST ask the "
             "patient directly for all required_registration_fields (full_name, date_of_birth, gender, "
             "phone_number, address) before calling POST /api/v1/patients and must never fabricate "
@@ -1362,24 +1362,31 @@ def create_app(
         payload: PatientLookupRequest,
         db: Session = Depends(_get_db),
     ) -> PatientLookupResponse:
-        target_raw = payload.phone_number.strip()
-        target_core = _extract_nepal_phone_core(target_raw)
-        candidates = list(
-            db.execute(
-                select(Patient)
-                .where(Patient.date_of_birth == payload.date_of_birth)
-                .order_by(Patient.id.asc())
-            )
-            .scalars()
-            .all()
-        )
         patient: Optional[Patient] = None
-        for cand in candidates:
-            if cand.phone_number.strip() == target_raw or (
-                target_core and _extract_nepal_phone_core(cand.phone_number) == target_core
-            ):
-                patient = cand
-                break
+        if payload.patient_code is not None:
+            patient = db.execute(
+                select(Patient).where(
+                    func.upper(Patient.patient_code) == payload.patient_code.upper()
+                )
+            ).scalar_one_or_none()
+        elif payload.phone_number is not None and payload.date_of_birth is not None:
+            target_raw = payload.phone_number
+            target_core = _extract_nepal_phone_core(target_raw)
+            candidates = list(
+                db.execute(
+                    select(Patient)
+                    .where(Patient.date_of_birth == payload.date_of_birth)
+                    .order_by(Patient.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for cand in candidates:
+                if cand.phone_number.strip() == target_raw or (
+                    target_core and _extract_nepal_phone_core(cand.phone_number) == target_core
+                ):
+                    patient = cand
+                    break
 
         if patient is None:
             return PatientLookupResponse(

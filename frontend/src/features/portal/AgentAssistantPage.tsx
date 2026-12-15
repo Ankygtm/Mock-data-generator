@@ -27,14 +27,18 @@ export function AgentAssistantPage({
   const [draftUrl, setDraftUrl] = useState<string>(savedUrl);
   const [urlError, setUrlError] = useState<string | null>(null);
 
+  const userName = user?.name ?? "";
+  const userUsername = user?.username ?? "";
+  const userEmail = user?.email ?? "";
+
   const userPayload = useMemo(
     () =>
       buildUserContextPayload({
-        name: user?.name ?? "",
-        username: user?.username ?? "",
-        email: user?.email ?? "",
+        name: userName,
+        username: userUsername,
+        email: userEmail,
       }),
-    [user]
+    [userName, userUsername, userEmail]
   );
 
   const embedResult = useMemo<{ url: string | null; error: string | null }>(() => {

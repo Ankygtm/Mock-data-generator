@@ -239,18 +239,49 @@ class MedicalHistoryOut(BaseModel):
 
 
 class PatientLookupRequest(BaseModel):
-    phone_number: str = Field(..., min_length=6, max_length=30)
-    date_of_birth: date = Field(
-        ...,
+    patient_code: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description=(
+            "Optional patient code (e.g., PAT-0001). Provide either patient_code OR both "
+            "phone_number and date_of_birth."
+        ),
+    )
+    phone_number: Optional[str] = Field(
+        default=None,
+        max_length=30,
+        description=(
+            "Patient contact phone number (required together with date_of_birth when "
+            "patient_code is omitted)."
+        ),
+    )
+    date_of_birth: Optional[date] = Field(
+        default=None,
         validation_alias=AliasChoices("date_of_birth", "dob"),
-        description="Patient date of birth (YYYY-MM-DD). Accepts 'date_of_birth' or 'dob'.",
+        description=(
+            "Patient date of birth (YYYY-MM-DD, accepts 'date_of_birth' or 'dob'). "
+            "Required together with phone_number when patient_code is omitted."
+        ),
     )
 
     @model_validator(mode="after")
-    def _validate_non_empty_phone(self) -> PatientLookupRequest:
-        if not self.phone_number.strip():
-            raise ValueError("phone_number must not be empty.")
-        return self
+    def _validate_lookup_fields(self) -> PatientLookupRequest:
+        self.patient_code = self.patient_code.strip() if self.patient_code and self.patient_code.strip() else None
+        self.phone_number = self.phone_number.strip() if self.phone_number and self.phone_number.strip() else None
+
+        if self.patient_code is not None:
+            if len(self.patient_code) < 2:
+                raise ValueError("patient_code must be at least 2 characters.")
+            return self
+
+        if self.phone_number is not None and self.date_of_birth is not None:
+            if len(self.phone_number) < 6:
+                raise ValueError("phone_number must be at least 6 characters.")
+            return self
+
+        raise ValueError(
+            "Provide either patient_code, or both phone_number and date_of_birth."
+        )
 
 
 class PatientCreateRequest(BaseModel):
