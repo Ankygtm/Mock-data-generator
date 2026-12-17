@@ -2,20 +2,18 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from "react";
-import { hospitalApi } from "../../lib/api";
+import { STATIC_DEMO_USERS, type StaticDemoUserRecord } from "../../lib/staticDemoData";
 import type { AuthLoginPayload, AuthRegisterPayload, UserOut } from "../../lib/types";
 
-const STORAGE_TOKEN_KEY = "mediciti_auth_token";
 const STORAGE_USER_KEY = "mediciti_auth_user";
+const STORAGE_CUSTOM_USERS_KEY = "mediciti_demo_registered_users";
 
 interface AuthContextValue {
   user: UserOut | null;
-  token: string | null;
   isLoading: boolean;
   login: (payload: AuthLoginPayload) => Promise<UserOut>;
   register: (payload: AuthRegisterPayload) => Promise<UserOut>;
@@ -33,77 +31,111 @@ function readStoredUser(): UserOut | null {
   }
 }
 
+function readRegisteredUsers(): StaticDemoUserRecord[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_CUSTOM_USERS_KEY);
+    return raw ? (JSON.parse(raw) as StaticDemoUserRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [token, setToken] = useState<string | null>(() =>
-    sessionStorage.getItem(STORAGE_TOKEN_KEY)
-  );
   const [user, setUser] = useState<UserOut | null>(() => readStoredUser());
-  const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(token));
 
-  useEffect(() => {
-    if (!token) {
-      setIsLoading(false);
-      return;
-    }
-    let cancelled = false;
-    hospitalApi
-      .me(token)
-      .then((freshUser) => {
-        if (cancelled) return;
-        setUser(freshUser);
-        sessionStorage.setItem(STORAGE_USER_KEY, JSON.stringify(freshUser));
-      })
-      .catch(() => {
-        if (cancelled) return;
-        sessionStorage.removeItem(STORAGE_TOKEN_KEY);
-        sessionStorage.removeItem(STORAGE_USER_KEY);
-        setToken(null);
-        setUser(null);
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [token]);
-
-  const persistSession = useCallback((nextToken: string, nextUser: UserOut) => {
-    sessionStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
+  const persistUser = useCallback((nextUser: UserOut) => {
     sessionStorage.setItem(STORAGE_USER_KEY, JSON.stringify(nextUser));
-    setToken(nextToken);
     setUser(nextUser);
   }, []);
 
   const login = useCallback(
     async (payload: AuthLoginPayload): Promise<UserOut> => {
-      const res = await hospitalApi.login(payload);
-      persistSession(res.access_token, res.user);
-      return res.user;
+      const ident = payload.identifier.trim().toLowerCase();
+      const allUsers = [...STATIC_DEMO_USERS, ...readRegisteredUsers()];
+      const matched = allUsers.find(
+        (rec) =>
+          rec.user.username.toLowerCase() === ident ||
+          rec.user.email.toLowerCase() === ident
+      );
+
+      if (!matched || matched.password !== payload.password) {
+        throw new Error("Invalid username/email or password.");
+      }
+
+      if (
+        payload.expected_user_type &&
+        matched.user.user_type !== payload.expected_user_type
+      ) {
+        throw new Error(
+          `Account '${matched.user.username}' belongs to role '${matched.user.user_type}', not '${payload.expected_user_type}'.`
+        );
+      }
+
+      persistUser(matched.user);
+      return matched.user;
     },
-    [persistSession]
+    [persistUser]
   );
 
   const register = useCallback(
     async (payload: AuthRegisterPayload): Promise<UserOut> => {
-      const res = await hospitalApi.register(payload);
-      persistSession(res.access_token, res.user);
-      return res.user;
+      const username = payload.username.trim().toLowerCase();
+      const email = payload.email.trim().toLowerCase();
+      if (!email.includes("@")) {
+        throw new Error("Please enter a valid email address.");
+      }
+
+      const customUsers = readRegisteredUsers();
+      const allUsers = [...STATIC_DEMO_USERS, ...customUsers];
+      const duplicate = allUsers.some(
+        (rec) =>
+          rec.user.username.toLowerCase() === username ||
+          rec.user.email.toLowerCase() === email
+      );
+      if (duplicate) {
+        throw new Error("An account with this username or email already exists.");
+      }
+
+      const nextIndex = allUsers.length + 1;
+      const newUser: UserOut = {
+        id: nextIndex,
+        user_code: `USR-${String(nextIndex).padStart(4, "0")}`,
+        name: payload.name.trim(),
+        username,
+        email,
+        user_type: payload.user_type,
+        doctor_id: null,
+        doctor_code: null,
+        doctor_name: null,
+        department_id: null,
+        department_name: null,
+        patient_id: payload.user_type === "customer" ? nextIndex : null,
+        patient_code:
+          payload.user_type === "customer"
+            ? `PAT-${String(nextIndex).padStart(4, "0")}`
+            : null,
+        is_active: true,
+      };
+
+      const nextCustom: StaticDemoUserRecord[] = [
+        ...customUsers,
+        { user: newUser, password: payload.password },
+      ];
+      localStorage.setItem(STORAGE_CUSTOM_USERS_KEY, JSON.stringify(nextCustom));
+      persistUser(newUser);
+      return newUser;
     },
-    [persistSession]
+    [persistUser]
   );
 
   const logout = useCallback(() => {
-    sessionStorage.removeItem(STORAGE_TOKEN_KEY);
     sessionStorage.removeItem(STORAGE_USER_KEY);
-    setToken(null);
     setUser(null);
   }, []);
 
   const value = useMemo<AuthContextValue>(
-    () => ({ user, token, isLoading, login, register, logout }),
-    [user, token, isLoading, login, register, logout]
+    () => ({ user, isLoading: false, login, register, logout }),
+    [user, login, register, logout]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

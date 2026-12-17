@@ -1,19 +1,19 @@
 import { useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Search } from "lucide-react";
-import { EmptyState, ErrorState, LoadingState } from "../../../components/ui/StateViews";
+import { EmptyState } from "../../../components/ui/StateViews";
 import { VisitDetailPanel } from "../../../components/ui/VisitDetailPanel";
-import { hospitalApi } from "../../../lib/api";
+import { STATIC_PATIENT_SUMMARIES } from "../../../lib/staticDemoData";
 
 export function DoctorPatientLookupPage() {
   const [inputCode, setInputCode] = useState("PAT-0001");
   const [activeCode, setActiveCode] = useState("PAT-0001");
 
-  const summaryQuery = useQuery({
-    queryKey: ["doctor-lookup-summary", activeCode],
-    queryFn: () => hospitalApi.getPatientClinicalSummary(activeCode),
-    enabled: Boolean(activeCode.trim()),
-  });
+  const summary =
+    STATIC_PATIENT_SUMMARIES[activeCode.trim().toUpperCase()] ??
+    Object.values(STATIC_PATIENT_SUMMARIES).find((entry) =>
+      entry.patient.full_name.toLowerCase().includes(activeCode.trim().toLowerCase())
+    ) ??
+    null;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -25,7 +25,7 @@ export function DoctorPatientLookupPage() {
       <div>
         <h1 className="text-2xl font-bold text-slate-900">Patient Clinical History</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Look up a patient&apos;s allergies, medications, and past confirmed OPD visits.
+          Look up sample patient summaries by code (PAT-0001, PAT-0002, PAT-0003) or name.
         </p>
       </div>
 
@@ -47,31 +47,28 @@ export function DoctorPatientLookupPage() {
         </button>
       </form>
 
-      {summaryQuery.isLoading ? <LoadingState message="Loading patient summary..." /> : null}
-      {summaryQuery.isError ? (
-        <ErrorState
-          message={summaryQuery.error.message}
-          onRetry={() => summaryQuery.refetch()}
+      {!summary ? (
+        <EmptyState
+          title="No sample patient matched"
+          description="Try PAT-0001, PAT-0002, or PAT-0003."
         />
-      ) : null}
-
-      {summaryQuery.data ? (
+      ) : (
         <div className="space-y-4">
           <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm">
             <p className="font-semibold text-slate-900">
-              {summaryQuery.data.patient.full_name} ({summaryQuery.data.patient.patient_code})
+              {summary.patient.full_name} ({summary.patient.patient_code})
             </p>
-            <p className="mt-1 text-xs text-slate-600">{summaryQuery.data.summary_text}</p>
+            <p className="mt-1 text-xs text-slate-600">{summary.summary_text}</p>
           </div>
-          {summaryQuery.data.visit_history.length === 0 ? (
+          {summary.visit_history.length === 0 ? (
             <EmptyState title="No visit history for this patient" />
           ) : (
-            summaryQuery.data.visit_history.map((v) => (
+            summary.visit_history.map((v) => (
               <VisitDetailPanel key={v.visit_code} visit={v} />
             ))
           )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

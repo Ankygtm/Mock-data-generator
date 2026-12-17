@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Building2, KeyRound, Stethoscope, User, UserCheck } from "lucide-react";
-import { ApiError } from "../../lib/api";
 import type { UserType } from "../../lib/types";
 import { useAuth } from "./AuthContext";
 
@@ -85,7 +84,7 @@ export function LoginPage() {
       });
       navigateByRole(user.user_type);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Unable to sign in.");
+      setError(err instanceof Error ? err.message : "Unable to sign in.");
     } finally {
       setSubmitting(false);
     }
@@ -109,7 +108,7 @@ export function LoginPage() {
       });
       navigateByRole(user.user_type);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Unable to register account.");
+      setError(err instanceof Error ? err.message : "Unable to register account.");
     } finally {
       setSubmitting(false);
     }

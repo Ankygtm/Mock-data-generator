@@ -1,32 +1,36 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
-import { EmptyState, ErrorState, LoadingState } from "../../../components/ui/StateViews";
+import { EmptyState } from "../../../components/ui/StateViews";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { VisitDetailPanel } from "../../../components/ui/VisitDetailPanel";
-import { hospitalApi } from "../../../lib/api";
+import { STATIC_OPD_VISITS } from "../../../lib/staticDemoData";
 import type { OpdVisitDetailOut } from "../../../lib/types";
 
 export function StakeholderOpdVisitsPage() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
-  const [selectedVisit, setSelectedVisit] = useState<OpdVisitDetailOut | null>(null);
+  const [selectedVisitCode, setSelectedVisitCode] = useState<string | null>(null);
 
-  const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ["stakeholder-opd-visits", statusFilter, search],
-    queryFn: () =>
-      hospitalApi.listOpdVisits({
-        visit_status: statusFilter === "all" ? undefined : statusFilter,
-        search: search.trim() || undefined,
-        limit: 40,
-      }),
-  });
+  const visits = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return STATIC_OPD_VISITS.filter((v) => {
+      if (statusFilter !== "all" && v.visit_status !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        v.visit_code.toLowerCase().includes(q) ||
+        v.appointment_code.toLowerCase().includes(q) ||
+        v.patient_name.toLowerCase().includes(q) ||
+        v.patient_code.toLowerCase().includes(q) ||
+        v.doctor_name.toLowerCase().includes(q) ||
+        v.department_name.toLowerCase().includes(q)
+      );
+    });
+  }, [statusFilter, search]);
 
-  const visits = data?.items ?? [];
-  const activeVisit =
-    selectedVisit && visits.some((v) => v.visit_code === selectedVisit.visit_code)
-      ? selectedVisit
-      : visits[0] ?? null;
+  const activeVisit: OpdVisitDetailOut | null =
+    visits.find((v) => v.visit_code === selectedVisitCode) ?? visits[0] ?? null;
 
   return (
     <div className="space-y-5">
@@ -34,8 +38,8 @@ export function StakeholderOpdVisitsPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">OPD Visit Explorer</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Inspect OPD visits, digital prescriptions, recommended tests, and visit
-            revenue ({data?.total ?? 0} total).
+            Sample OPD visits, digital prescriptions, recommended tests, and visit revenue (
+            {visits.length} shown).
           </p>
         </div>
 
@@ -60,18 +64,13 @@ export function StakeholderOpdVisitsPage() {
             <option value="completed">Completed</option>
             <option value="pending">Pending</option>
             <option value="checked_in">Checked In</option>
-            <option value="cancelled">Cancelled</option>
           </select>
         </div>
       </div>
 
-      {isLoading ? <LoadingState message="Loading OPD visits..." /> : null}
-      {isError ? <ErrorState message={error.message} onRetry={() => refetch()} /> : null}
-      {!isLoading && !isError && visits.length === 0 ? (
+      {visits.length === 0 ? (
         <EmptyState title="No OPD visits matched your filters" />
-      ) : null}
-
-      {visits.length > 0 ? (
+      ) : (
         <div className="grid gap-5 lg:grid-cols-12">
           <div className="space-y-2 lg:col-span-5">
             {visits.map((visit) => {
@@ -80,7 +79,7 @@ export function StakeholderOpdVisitsPage() {
                 <button
                   key={visit.visit_code}
                   type="button"
-                  onClick={() => setSelectedVisit(visit)}
+                  onClick={() => setSelectedVisitCode(visit.visit_code)}
                   className={`w-full rounded-xl border p-3.5 text-left transition ${
                     selected
                       ? "border-brand-600 bg-brand-50/70"
@@ -111,7 +110,7 @@ export function StakeholderOpdVisitsPage() {
             {activeVisit ? <VisitDetailPanel visit={activeVisit} /> : null}
           </div>
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

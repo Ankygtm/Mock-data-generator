@@ -1,21 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ClipboardCheck, Clock, Stethoscope } from "lucide-react";
-import { ErrorState, LoadingState } from "../../../components/ui/StateViews";
-import { hospitalApi } from "../../../lib/api";
+import { STATIC_OPD_VISITS } from "../../../lib/staticDemoData";
 import { useAuth } from "../../auth/AuthContext";
 
 export function DoctorOverviewPage() {
   const { user } = useAuth();
-  const doctorId = user?.doctor_id ?? undefined;
+  const doctorId = user?.doctor_id ?? 1;
 
-  const visitsQuery = useQuery({
-    queryKey: ["doctor-overview-visits", doctorId],
-    queryFn: () => hospitalApi.listOpdVisits({ doctor_id: doctorId, limit: 100 }),
-    enabled: Boolean(doctorId),
-  });
-
-  const visits = visitsQuery.data?.items ?? [];
+  const visits = STATIC_OPD_VISITS.filter((v) => v.doctor_id === doctorId);
   const pendingCount = visits.filter(
     (v) => v.visit_status === "pending" || v.visit_status === "checked_in"
   ).length;
@@ -47,47 +39,43 @@ export function DoctorOverviewPage() {
             </div>
           </div>
 
-          <Link
-            to="/portal/doctor/opd-visits"
-            className="rounded-lg bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
-          >
-            Open OPD Visit Queue
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              to="/portal/doctor/opd-visits"
+              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              View OPD Visits
+            </Link>
+            <Link
+              to="/portal/doctor/ai-assistant"
+              className="rounded-lg bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
+            >
+              Open AI Assistant
+            </Link>
+          </div>
         </div>
       </div>
 
-      {visitsQuery.isLoading ? <LoadingState message="Loading doctor visits..." /> : null}
-      {visitsQuery.isError ? (
-        <ErrorState
-          message={visitsQuery.error.message}
-          onRetry={() => visitsQuery.refetch()}
-        />
-      ) : null}
-
-      {visitsQuery.data ? (
-        <div className="grid gap-4 sm:grid-cols-3">
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <p className="text-xs font-medium text-slate-500">Total Assigned Visits</p>
-            <p className="mt-1 text-2xl font-bold text-slate-900">
-              {visitsQuery.data.total}
-            </p>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-amber-700">
-              <Clock className="h-4 w-4" />
-              Pending / Checked-in
-            </div>
-            <p className="mt-1 text-2xl font-bold text-slate-900">{pendingCount}</p>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-              <ClipboardCheck className="h-4 w-4" />
-              Completed Visits
-            </div>
-            <p className="mt-1 text-2xl font-bold text-slate-900">{completedCount}</p>
-          </div>
+      <div className="grid gap-4 sm:grid-cols-3">
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <p className="text-xs font-medium text-slate-500">Total Assigned Visits</p>
+          <p className="mt-1 text-2xl font-bold text-slate-900">{visits.length}</p>
         </div>
-      ) : null}
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-amber-700">
+            <Clock className="h-4 w-4" />
+            Pending / Checked-in
+          </div>
+          <p className="mt-1 text-2xl font-bold text-slate-900">{pendingCount}</p>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <ClipboardCheck className="h-4 w-4" />
+            Completed Visits
+          </div>
+          <p className="mt-1 text-2xl font-bold text-slate-900">{completedCount}</p>
+        </div>
+      </div>
     </div>
   );
 }

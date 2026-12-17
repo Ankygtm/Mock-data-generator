@@ -1,51 +1,34 @@
-import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { EmptyState, ErrorState, LoadingState } from "../../../components/ui/StateViews";
+import { useMemo, useState } from "react";
+import { EmptyState } from "../../../components/ui/StateViews";
 import { StatusBadge } from "../../../components/ui/StatusBadge";
 import { VisitDetailPanel } from "../../../components/ui/VisitDetailPanel";
-import { hospitalApi } from "../../../lib/api";
+import { STATIC_OPD_VISITS, STATIC_PATIENT_SUMMARIES } from "../../../lib/staticDemoData";
 import type { OpdVisitDetailOut } from "../../../lib/types";
 import { useAuth } from "../../auth/AuthContext";
-import { DoctorConsultationForm } from "./DoctorConsultationForm";
 
 export function DoctorOpdVisitsPage() {
   const { user } = useAuth();
-  const queryClient = useQueryClient();
-  const doctorId = user?.doctor_id ?? undefined;
+  const doctorId = user?.doctor_id ?? 1;
 
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [selectedVisitCode, setSelectedVisitCode] = useState<string | null>(null);
 
-  const visitsQuery = useQuery({
-    queryKey: ["doctor-opd-visits", doctorId, statusFilter],
-    queryFn: () =>
-      hospitalApi.listOpdVisits({
-        doctor_id: doctorId,
-        visit_status: statusFilter === "all" ? undefined : statusFilter,
-        limit: 40,
+  const visits = useMemo(
+    () =>
+      STATIC_OPD_VISITS.filter((v) => {
+        if (v.doctor_id !== doctorId) return false;
+        if (statusFilter !== "all" && v.visit_status !== statusFilter) return false;
+        return true;
       }),
-    enabled: Boolean(doctorId),
-  });
+    [doctorId, statusFilter]
+  );
 
-  const visits = visitsQuery.data?.items ?? [];
   const activeVisit: OpdVisitDetailOut | null =
     visits.find((v) => v.visit_code === selectedVisitCode) ?? visits[0] ?? null;
 
-  const summaryQuery = useQuery({
-    queryKey: ["doctor-patient-summary", activeVisit?.patient_code],
-    queryFn: () =>
-      hospitalApi.getPatientClinicalSummary(activeVisit?.patient_code ?? ""),
-    enabled: Boolean(activeVisit?.patient_code),
-  });
-
-  const handleVisitConfirmed = (updated: OpdVisitDetailOut) => {
-    setSelectedVisitCode(updated.visit_code);
-    void queryClient.invalidateQueries({ queryKey: ["doctor-opd-visits"] });
-    void queryClient.invalidateQueries({ queryKey: ["doctor-overview-visits"] });
-    void queryClient.invalidateQueries({
-      queryKey: ["doctor-patient-summary", updated.patient_code],
-    });
-  };
+  const patientSummary = activeVisit
+    ? STATIC_PATIENT_SUMMARIES[activeVisit.patient_code] ?? null
+    : null;
 
   return (
     <div className="space-y-5">
@@ -53,8 +36,7 @@ export function DoctorOpdVisitsPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Doctor OPD Visits</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Review patient longitudinal history and confirm pending visits with digital
-            prescriptions & tests.
+            Static sample OPD queue and patient longitudinal summaries.
           </p>
         </div>
 
@@ -71,18 +53,9 @@ export function DoctorOpdVisitsPage() {
         </select>
       </div>
 
-      {visitsQuery.isLoading ? <LoadingState message="Loading OPD queue..." /> : null}
-      {visitsQuery.isError ? (
-        <ErrorState
-          message={visitsQuery.error.message}
-          onRetry={() => visitsQuery.refetch()}
-        />
-      ) : null}
-      {!visitsQuery.isLoading && !visitsQuery.isError && visits.length === 0 ? (
+      {visits.length === 0 ? (
         <EmptyState title="No OPD visits found for this filter" />
-      ) : null}
-
-      {visits.length > 0 ? (
+      ) : (
         <div className="grid gap-5 lg:grid-cols-12">
           <div className="space-y-2 lg:col-span-4">
             {visits.map((v) => {
@@ -113,30 +86,19 @@ export function DoctorOpdVisitsPage() {
           </div>
 
           <div className="space-y-4 lg:col-span-8">
-            {summaryQuery.data ? (
+            {patientSummary ? (
               <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-700">
                 <p className="font-semibold text-slate-900">
-                  Pre-Visit Patient Clinical Summary
+                  Patient Clinical Summary
                 </p>
-                <p className="mt-1">{summaryQuery.data.summary_text}</p>
+                <p className="mt-1">{patientSummary.summary_text}</p>
               </div>
             ) : null}
 
-            {activeVisit ? (
-              activeVisit.visit_status === "pending" ||
-              activeVisit.visit_status === "checked_in" ? (
-                <DoctorConsultationForm
-                  key={activeVisit.visit_code}
-                  visit={activeVisit}
-                  onConfirmed={handleVisitConfirmed}
-                />
-              ) : (
-                <VisitDetailPanel visit={activeVisit} />
-              )
-            ) : null}
+            {activeVisit ? <VisitDetailPanel visit={activeVisit} /> : null}
           </div>
         </div>
-      ) : null}
+      )}
     </div>
   );
 }
